@@ -386,6 +386,31 @@ def mask_user_if_needed(
     return mask_user_id(user_id)
 
 
+CALL_SIGNALING_EVENT_TYPES = frozenset(
+    {
+        # MatrixRTC / Element Call (MSC3401 / MSC4143 / MSC4075)
+        "org.matrix.msc3401.call",
+        "org.matrix.msc3401.call.member",
+        "m.call",
+        "m.call.member",
+        "org.matrix.msc4075.rtc.notification",
+        "m.rtc.notification",
+        "org.matrix.msc4075.call.notify",
+        "m.call.notify",
+        # Classic Matrix 1-1 VoIP
+        "m.call.invite",
+        "m.call.candidates",
+        "m.call.answer",
+        "m.call.hangup",
+        "m.call.select_answer",
+        "m.call.negotiate",
+        "m.call.reject",
+        "m.call.sdp_stream_metadata_changed",
+        "m.call.asserted_identity",
+    }
+)
+
+
 def mask_event_dict_for_non_staff(
     ev: dict,
     requester_user: Optional[str],
@@ -395,6 +420,12 @@ def mask_event_dict_for_non_staff(
 ) -> dict:
     """Mask sender, state_key, and displayname on a serialized event dict if requester is non-staff."""
     if is_staff or not isinstance(ev, dict):
+        return ev
+
+    # Preserve real MXIDs on MatrixRTC & VoIP call signaling events so that
+    # event.sender matches MSC3401 state_key (_<mxid>_<device>_m.call),
+    # content.membershipID, and LiveKit SFU OpenID participant identity.
+    if ev.get("type") in CALL_SIGNALING_EVENT_TYPES:
         return ev
 
     sender = ev.get("sender")

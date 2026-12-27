@@ -27,6 +27,7 @@ from synapse.api.errors import AuthError, Codes, NotFoundError, SynapseError
 from synapse.http.server import HttpServer
 from synapse.http.servlet import RestServlet, parse_json_object_from_request
 from synapse.http.site import SynapseRequest
+from synapse.staff_filter import unmask_user_id
 from synapse.types import JsonDict, JsonMapping, RoomID
 
 from ._base import client_patterns
@@ -72,6 +73,38 @@ class AccountDataServlet(RestServlet):
         self.store = hs.get_datastores().main
         self.handler = hs.get_account_data_handler()
         self._push_rules_handler = hs.get_push_rules_handler()
+        self._storage_controllers = hs.get_storage_controllers()
+
+    async def _normalize_m_direct_body(self, body: JsonDict) -> JsonDict:
+        """Rewrite masked peer MXIDs and auto-tombstoned Element X staging rooms
+        to their clean unencrypted replacement rooms inside `m.direct`."""
+        normalized: JsonDict = {}
+        for peer_key, room_list in body.items():
+            real_peer = (
+                unmask_user_id(peer_key) if isinstance(peer_key, str) else peer_key
+            )
+            if not isinstance(room_list, list):
+                normalized.setdefault(real_peer, room_list)
+                continue
+            target_list = normalized.setdefault(real_peer, [])
+            if not isinstance(target_list, list):
+                continue
+            for rid in room_list:
+                resolved_rid = rid
+                if isinstance(rid, str) and rid.startswith("!"):
+                    try:
+                        ts_ev = await self._storage_controllers.state.get_current_state_event(
+                            rid, "m.room.tombstone", ""
+                        )
+                        if ts_ev is not None:
+                            repl = (ts_ev.content or {}).get("replacement_room")
+                            if isinstance(repl, str) and repl.startswith("!"):
+                                resolved_rid = repl
+                    except Exception:
+                        pass
+                if resolved_rid not in target_list:
+                    target_list.append(resolved_rid)
+        return normalized
 
     async def on_PUT(
         self, request: SynapseRequest, user_id: str, account_data_type: str
@@ -94,6 +127,9 @@ class AccountDataServlet(RestServlet):
                     user_id, account_data_type
                 )
                 return 200, {}
+
+        if account_data_type == "m.direct" and isinstance(body, dict) and body:
+            body = await self._normalize_m_direct_body(body)
 
         await self.handler.add_account_data_for_user(user_id, account_data_type, body)
 

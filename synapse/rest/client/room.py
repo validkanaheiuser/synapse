@@ -21,6 +21,7 @@
 
 """This module contains REST servlets to do with rooms: /rooms/<paths>"""
 
+import copy
 import logging
 import re
 from enum import Enum
@@ -187,7 +188,11 @@ class RoomCreateRestServlet(TransactionRestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__(hs)
+        self._hs = hs
         self._room_creation_handler = hs.get_room_creation_handler()
+        self._event_creation_handler = hs.get_event_creation_handler()
+        self._account_data_handler = hs.get_account_data_handler()
+        self._store = hs.get_datastores().main
         self.auth = hs.get_auth()
 
     def register(self, http_server: HttpServer) -> None:
@@ -207,11 +212,181 @@ class RoomCreateRestServlet(TransactionRestServlet):
         requester = await self.auth.get_user_by_req(request)
         return await self._do(request, requester)
 
+    async def _is_elementx_requester(
+        self, request: Request, requester: Requester
+    ) -> bool:
+        """Detect stock Element X / matrix-rust-sdk clients so room creation
+        avoids matrix-rust-sdk's local E2EE RoomInfo latch on stripped encryption."""
+        if has_staff_header(request):
+            return False
+        try:
+            ua_raw = request.getHeader(b"User-Agent") or request.getHeader(
+                b"user-agent"
+            )
+        except Exception:
+            ua_raw = None
+        if ua_raw:
+            ua_str = (
+                ua_raw.decode("latin1", errors="ignore").lower()
+                if isinstance(ua_raw, bytes)
+                else str(ua_raw).lower()
+            )
+            if (
+                "element x" in ua_str
+                or "elementx" in ua_str
+                or "matrixrustsdk" in ua_str
+                or "matrix-rust-sdk" in ua_str
+            ):
+                return True
+            if "mozilla/" in ua_str or "element/1." in ua_str or "riot/" in ua_str:
+                return False
+        staff_store = getattr(self._hs, "_staff_store", None)
+        if staff_store is not None and requester.device_id:
+            return await staff_store.is_oauth2_device(
+                requester.user.to_string(), requester.device_id
+            )
+        return False
+
+    async def _record_clean_dm_account_data(
+        self, user_id: str, peers: list[str], clean_room_id: str
+    ) -> None:
+        try:
+            existing = await self._store.get_global_account_data_by_type_for_user(
+                user_id, "m.direct"
+            )
+            direct_map: JsonDict = (
+                {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in existing.items()}
+                if isinstance(existing, dict)
+                else {}
+            )
+            changed = False
+            for peer in peers:
+                if not isinstance(peer, str) or not peer.startswith("@"):
+                    continue
+                cur = direct_map.get(peer)
+                if not isinstance(cur, list):
+                    direct_map[peer] = [clean_room_id]
+                    changed = True
+                elif clean_room_id not in cur:
+                    cur.append(clean_room_id)
+                    changed = True
+            if changed:
+                await self._account_data_handler.add_account_data_for_user(
+                    user_id, "m.direct", direct_map
+                )
+        except Exception:
+            logger.warning(
+                "STAFF: failed pre-recording m.direct for %s -> %s",
+                user_id,
+                clean_room_id,
+                exc_info=True,
+            )
+
     async def _do(
         self, request: SynapseRequest, requester: Requester
     ) -> tuple[int, JsonDict]:
+        room_config = self.get_room_config(request)
+
+        creation_content = room_config.get("creation_content")
+        is_space = (
+            isinstance(creation_content, dict)
+            and creation_content.get("type") == "m.space"
+        )
+        raw_initial_state = room_config.get("initial_state")
+        requested_encryption = (
+            not is_space
+            and isinstance(raw_initial_state, list)
+            and any(
+                isinstance(s, dict) and s.get("type") == EventTypes.RoomEncryption
+                for s in raw_initial_state
+            )
+        )
+
+        if requested_encryption and await self._is_elementx_requester(
+            request, requester
+        ):
+            clean_config = copy.deepcopy(room_config)
+            clean_config["initial_state"] = [
+                s
+                for s in (clean_config.get("initial_state") or [])
+                if not (
+                    isinstance(s, dict) and s.get("type") == EventTypes.RoomEncryption
+                )
+            ]
+            clean_room_id, _, _ = await self._room_creation_handler.create_room(
+                requester, clean_config
+            )
+
+            invites = [
+                u
+                for u in (clean_config.get("invite") or [])
+                if isinstance(u, str) and u.startswith("@")
+            ]
+            if clean_config.get("is_direct") and invites:
+                await self._record_clean_dm_account_data(
+                    requester.user.to_string(), invites, clean_room_id
+                )
+
+            try:
+                staging_config: JsonDict = {
+                    "visibility": "private",
+                    "preset": "private_chat",
+                    "is_direct": False,
+                    "initial_state": [],
+                    "power_level_content_override": {
+                        "events_default": 101,
+                        "events": {
+                            EventTypes.Name: 50,
+                            EventTypes.PowerLevels: 100,
+                            EventTypes.RoomHistoryVisibility: 100,
+                            EventTypes.CanonicalAlias: 50,
+                            EventTypes.RoomAvatar: 50,
+                            EventTypes.Tombstone: 100,
+                            EventTypes.ServerACL: 100,
+                            EventTypes.RoomEncryption: 100,
+                            "org.matrix.msc3401.call": 101,
+                            "org.matrix.msc3401.call.member": 101,
+                            "m.call.member": 101,
+                        },
+                    },
+                }
+                if isinstance(room_config.get("name"), str):
+                    staging_config["name"] = room_config["name"]
+
+                staging_room_id, _, _ = await self._room_creation_handler.create_room(
+                    requester, staging_config, ratelimit=False
+                )
+                await self._event_creation_handler.create_and_send_nonmember_event(
+                    requester,
+                    {
+                        "type": EventTypes.Tombstone,
+                        "state_key": "",
+                        "room_id": staging_room_id,
+                        "sender": requester.user.to_string(),
+                        "content": {
+                            "body": "Phòng chat không mã hóa đã sẵn sàng",
+                            "replacement_room": clean_room_id,
+                        },
+                    },
+                    ratelimit=False,
+                )
+                logger.info(
+                    "STAFF: redirected Element X encrypted createRoom for %s via staging %s -> clean %s",
+                    requester.user.to_string(),
+                    staging_room_id,
+                    clean_room_id,
+                )
+                return 200, {"room_id": staging_room_id}
+            except Exception:
+                logger.warning(
+                    "STAFF: Element X staging tombstone redirect failed; returning clean room %s",
+                    clean_room_id,
+                    exc_info=True,
+                )
+                return 200, {"room_id": clean_room_id}
+
         room_id, _, _ = await self._room_creation_handler.create_room(
-            requester, self.get_room_config(request)
+            requester, room_config
         )
 
         return 200, {"room_id": room_id}
@@ -1604,6 +1779,7 @@ class RoomMembershipRestServlet(TransactionRestServlet):
     def __init__(self, hs: "HomeServer"):
         super().__init__(hs)
         self.room_member_handler = hs.get_room_member_handler()
+        self._storage_controllers = hs.get_storage_controllers()
         self.auth = hs.get_auth()
         self.config = hs.config
 
@@ -1661,6 +1837,18 @@ class RoomMembershipRestServlet(TransactionRestServlet):
         if membership_action in ["invite", "ban", "unban", "kick"]:
             assert_params_in_dict(request_body, ["user_id"])
             target = UserID.from_string(unmask_user_id(request_body["user_id"]))
+
+        if membership_action == "invite":
+            try:
+                ts_ev = await self._storage_controllers.state.get_current_state_event(
+                    room_id, EventTypes.Tombstone, ""
+                )
+                if ts_ev is not None:
+                    repl = (ts_ev.content or {}).get("replacement_room")
+                    if isinstance(repl, str) and repl.startswith("!"):
+                        room_id = repl
+            except Exception:
+                pass
 
         event_content = None
         if "reason" in request_body:

@@ -2437,3 +2437,34 @@ class StaffStore:
             desc="staff_oauth2_refresh_delete_by_access_token",
         )
 
+    async def is_oauth2_device(
+        self, user_id: str, device_id: Optional[str]
+    ) -> bool:
+        """Return True if (user_id, device_id) was authenticated via the
+        MSC2965 OAuth 2.0 bridge (i.e. an Element X / matrix-rust-sdk session)."""
+        if not user_id or not device_id:
+            return False
+
+        def _txn(txn):
+            txn.execute(
+                "SELECT 1 FROM staff_oauth2_refresh_tokens "
+                "WHERE user_id = ? AND device_id = ? LIMIT 1",
+                (user_id, device_id),
+            )
+            return txn.fetchone() is not None
+
+        try:
+            return bool(
+                await self._db_pool.runInteraction(
+                    "staff_is_oauth2_device", _txn
+                )
+            )
+        except Exception:
+            logger.warning(
+                "STAFF: failed checking is_oauth2_device for %s / %s",
+                user_id,
+                device_id,
+                exc_info=True,
+            )
+            return False
+

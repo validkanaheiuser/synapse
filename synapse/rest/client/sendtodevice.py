@@ -28,6 +28,7 @@ from synapse.http.servlet import assert_params_in_dict, parse_json_object_from_r
 from synapse.http.site import SynapseRequest
 from synapse.logging.opentracing import set_tag
 from synapse.rest.client.transactions import HttpTransactionCache
+from synapse.staff_filter import unmask_user_id
 from synapse.types import JsonDict, Requester
 
 from ._base import client_patterns
@@ -74,8 +75,29 @@ class SendToDeviceRestServlet(servlet.RestServlet):
         content = parse_json_object_from_request(request)
         assert_params_in_dict(content, ("messages",))
 
+        raw_messages = content["messages"]
+        if isinstance(raw_messages, dict):
+            unmasked_messages: JsonDict = {}
+            for target_uid, dev_map in raw_messages.items():
+                real_uid = (
+                    unmask_user_id(target_uid)
+                    if isinstance(target_uid, str)
+                    else target_uid
+                )
+                if (
+                    real_uid in unmasked_messages
+                    and isinstance(unmasked_messages[real_uid], dict)
+                    and isinstance(dev_map, dict)
+                ):
+                    merged = dict(unmasked_messages[real_uid])
+                    merged.update(dev_map)
+                    unmasked_messages[real_uid] = merged
+                else:
+                    unmasked_messages[real_uid] = dev_map
+            raw_messages = unmasked_messages
+
         await self.device_message_handler.send_device_message(
-            requester, message_type, content["messages"]
+            requester, message_type, raw_messages
         )
 
         return 200, {}

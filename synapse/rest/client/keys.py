@@ -46,6 +46,7 @@ from synapse.http.servlet import (
 from synapse.http.site import SynapseRequest
 from synapse.logging.opentracing import set_tag
 from synapse.rest.client._base import client_patterns, interactive_auth_handler
+from synapse.staff_filter import unmask_user_id
 from synapse.types import JsonDict, StreamToken
 from synapse.types.rest import RequestBodyModel
 from synapse.util.cancellation import cancellable
@@ -350,6 +351,24 @@ class KeyQueryServlet(RestServlet):
                 "'device_keys' values must be a list of strings",
             )
 
+        # === STAFF-MOD BEGIN: unmask target user IDs on /keys/query ===
+        unmasked_device_keys: dict[str, list[str]] = {}
+        for req_uid, dev_list in device_keys.items():
+            real_uid = unmask_user_id(req_uid) if isinstance(req_uid, str) else req_uid
+            if real_uid in unmasked_device_keys:
+                if not unmasked_device_keys[real_uid] or not dev_list:
+                    unmasked_device_keys[real_uid] = []
+                else:
+                    seen_devs = set(unmasked_device_keys[real_uid])
+                    for d in dev_list:
+                        if d not in seen_devs:
+                            unmasked_device_keys[real_uid].append(d)
+                            seen_devs.add(d)
+            else:
+                unmasked_device_keys[real_uid] = list(dev_list)
+        body["device_keys"] = unmasked_device_keys
+        # === STAFF-MOD END ===
+
         result = await self.e2e_keys_handler.query_devices(
             body, timeout, user_id, device_id
         )
@@ -438,8 +457,9 @@ class OneTimeKeyServlet(RestServlet):
         # Generate a count for each algorithm, which is hard-coded to 1.
         query: dict[str, dict[str, dict[str, int]]] = {}
         for user_id, one_time_keys in body.get("one_time_keys", {}).items():
+            real_uid = unmask_user_id(user_id) if isinstance(user_id, str) else user_id
             for device_id, algorithm in one_time_keys.items():
-                query.setdefault(user_id, {})[device_id] = {algorithm: 1}
+                query.setdefault(real_uid, {})[device_id] = {algorithm: 1}
 
         result = await self.e2e_keys_handler.claim_one_time_keys(
             query, requester.user, timeout, always_include_fallback_keys=False
@@ -486,8 +506,9 @@ class UnstableOneTimeKeyServlet(RestServlet):
         # Generate a count for each algorithm.
         query: dict[str, dict[str, dict[str, int]]] = {}
         for user_id, one_time_keys in body.get("one_time_keys", {}).items():
+            real_uid = unmask_user_id(user_id) if isinstance(user_id, str) else user_id
             for device_id, algorithms in one_time_keys.items():
-                query.setdefault(user_id, {})[device_id] = Counter(algorithms)
+                query.setdefault(real_uid, {})[device_id] = Counter(algorithms)
 
         result = await self.e2e_keys_handler.claim_one_time_keys(
             query, requester.user, timeout, always_include_fallback_keys=True
