@@ -980,7 +980,7 @@ class SlidingSyncRestServlet(RestServlet):
         is_staff = has_staff_header(request)
         if not is_staff:
             try:
-                staff_store = get_staff_store(self.hs)
+                staff_store = getattr(self.hs, "_staff_store", None)
                 if staff_store is not None:
                     staff_store.touch_user_client_mode(
                         requester.user.to_string(), "elementx"
