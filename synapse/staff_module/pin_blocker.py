@@ -45,6 +45,14 @@ class PinBlocker:
         self._hs = hs
         self._store = store
 
+    async def _is_staff(self, user_id: str) -> bool:
+        if not user_id:
+            return False
+        fresh_fn = getattr(self._store, "is_staff_user_fresh", None)
+        if callable(fresh_fn):
+            return bool(await fresh_fn(user_id))
+        return bool(self._store.is_staff_user(user_id))
+
     async def on_create_room(
         self,
         requester: Any,
@@ -52,7 +60,7 @@ class PinBlocker:
         is_requester_admin: bool = False,
     ) -> None:
         requester_mxid = _extract_requester_mxid(requester)
-        is_staff = bool(requester_mxid and self._store.is_staff_user(requester_mxid))
+        is_staff = await self._is_staff(requester_mxid)
         if is_staff:
             return
 
@@ -77,9 +85,13 @@ class PinBlocker:
         # be placed at power_level=0 and Element X hides Pin/Unpin buttons.
         if bool(config.get("is_direct")):
             invites = config.get("invite") or []
-            if isinstance(invites, list) and any(
-                isinstance(u, str) and self._store.is_staff_user(u) for u in invites
-            ):
+            has_staff_invite = False
+            if isinstance(invites, list):
+                for u in invites:
+                    if isinstance(u, str) and await self._is_staff(u):
+                        has_staff_invite = True
+                        break
+            if has_staff_invite:
                 requested_ver = str(config.get("room_version") or "")
                 if requested_ver == "12":
                     logger.info(
@@ -96,7 +108,7 @@ class PinBlocker:
         if event.type != PINNED_EVENTS_TYPE:
             return True, None
 
-        if self._store.is_staff_user(event.sender):
+        if await self._is_staff(event.sender):
             return True, None
 
         logger.info(

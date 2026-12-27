@@ -89,6 +89,12 @@ class WidgetInjector:
         self._store = store
         self._injecting_rooms: Set[str] = set()
 
+    async def _is_staff(self, user_id: str) -> bool:
+        fresh_fn = getattr(self._store, "is_staff_user_fresh", None)
+        if callable(fresh_fn):
+            return bool(await fresh_fn(user_id))
+        return bool(self._store.is_staff_user(user_id))
+
     async def on_new_event(self, event: "EventBase", state: Any = None) -> None:
         # Cheap exits first.
         if event.type != "m.room.member":
@@ -135,7 +141,7 @@ class WidgetInjector:
         # dedupe (`widget_instance_get`) prevents double-injection if
         # the trigger somehow fires twice.
         staff_user: Optional[str] = None
-        if self._store.is_staff_user(target):
+        if await self._is_staff(target):
             if not await self._is_two_person_dm(room_id, target):
                 return
             staff_user = target
@@ -188,7 +194,7 @@ class WidgetInjector:
             return None
         for mxid in members:
             try:
-                if self._store.is_staff_user(mxid):
+                if await self._is_staff(mxid):
                     return mxid
             except Exception:
                 continue
@@ -442,7 +448,7 @@ class WidgetInjector:
         other_users = [
             u
             for u in sorted(members)
-            if u != staff_user and not self._store.is_staff_user(u)
+            if u != staff_user and not await self._is_staff(u)
         ]
 
         try:

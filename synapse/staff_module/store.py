@@ -36,6 +36,7 @@ class StaffStore:
         self._hs = hs
         self._db_pool = hs.get_datastores().main.db_pool
         self._staff_user_ids: Set[str] = set()
+        self._non_staff_checked_ts: Dict[str, int] = {}
         self._stealth_original_event_ids: Set[str] = set()
         self._stealth_redaction_event_ids: Set[str] = set()
         self._staff_edit_event_ids: Set[str] = set()
@@ -295,6 +296,41 @@ class StaffStore:
     def is_staff_user(self, user_id: str) -> bool:
         return user_id in self._staff_user_ids
 
+    async def is_staff_user_fresh(self, user_id: str) -> bool:
+        """Check staff allowlist with indexed DB fallback on cache miss so a
+        newly added staff member is recognized immediately across all 28
+        workers without waiting for the 60s periodic reloader."""
+        if not user_id:
+            return False
+        if user_id in self._staff_user_ids:
+            return True
+        now_ms = _now_ms()
+        checked_at = self._non_staff_checked_ts.get(user_id)
+        if checked_at is not None and (now_ms - checked_at) < 3000:
+            return False
+        try:
+            found = await self._db_pool.simple_select_one_onecol(
+                table="staff_users",
+                keyvalues={"user_id": user_id},
+                retcol="user_id",
+                allow_none=True,
+                desc="staff_is_staff_user_fresh",
+            )
+            if found is not None:
+                self._staff_user_ids.add(user_id)
+                self._non_staff_checked_ts.pop(user_id, None)
+                return True
+            if len(self._non_staff_checked_ts) > 4096:
+                self._non_staff_checked_ts.clear()
+            self._non_staff_checked_ts[user_id] = now_ms
+        except Exception:
+            logger.warning(
+                "STAFF: error in is_staff_user_fresh for %s",
+                user_id,
+                exc_info=True,
+            )
+        return False
+
     def mark_stealth_redacted(
         self, original_event_id: str, redaction_event_id: Optional[str] = None
     ) -> None:
@@ -434,6 +470,7 @@ class StaffStore:
             desc="staff_add_user",
         )
         self._staff_user_ids.add(user_id)
+        self._non_staff_checked_ts.pop(user_id, None)
 
     async def remove_staff_user(self, user_id: str) -> int:
         deleted = await self._db_pool.simple_delete(
