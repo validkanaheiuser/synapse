@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tupl
 
 from .forge import send_event_as, send_replace_edit_as
 from .pin_blocker import PINNED_EVENTS_TYPE
+from .stealth import stealth_redact_event
 from .widget_payload import build_widget_state_content
 
 if TYPE_CHECKING:
@@ -363,6 +364,104 @@ class WidgetInjector:
             widgets_dict[w["widget_id"]] = w
         return widgets_dict
 
+    async def get_dm_delivery_targets(
+        self, room_id: str, staff_user: str
+    ) -> Tuple[bool, bool]:
+        """Return `(want_classic_widgets, want_elementx_pinned_links)` for the
+        customer in `room_id`.  Element Classic customers get only widgets;
+        Element X customers get only pinned link messages."""
+        staff_cfg = getattr(self._hs.config, "staff", None)
+        cfg_widgets = bool(getattr(staff_cfg, "staff_inject_widgets", True))
+        cfg_pinned = bool(getattr(staff_cfg, "staff_inject_pinned_links", True))
+
+        resolver = getattr(self._store, "resolve_customer_delivery_targets", None)
+        if not callable(resolver):
+            return cfg_widgets, cfg_pinned
+
+        main = self._hs.get_datastores().main
+        try:
+            members: Set[str] = set(await main.get_users_in_room(room_id))
+        except Exception:
+            members = set()
+
+        peers = [
+            u for u in sorted(members) if u != staff_user and not await self._is_staff(u)
+        ]
+        if not peers:
+            peers = [u for u in sorted(members) if u != staff_user]
+        if not peers:
+            return False, False
+
+        return await resolver(peers[0])
+
+    async def reconcile_customer_dms(self, customer_user: str) -> None:
+        """Reconcile all 2-person staff DMs of `customer_user` when they log
+        into Element X (or Element Classic) for the first time."""
+        if not customer_user or await self._is_staff(customer_user):
+            return
+        main = self._hs.get_datastores().main
+        try:
+            joined = await main.get_rooms_for_user(customer_user)
+        except Exception:
+            return
+        for room_id in sorted(joined):
+            try:
+                staff_user = await self._find_staff_in_room(room_id)
+                if not staff_user:
+                    continue
+                if not await self._is_two_person_dm(room_id, staff_user):
+                    continue
+                await self._inject_widgets_for_staff(room_id, staff_user)
+            except Exception:
+                logger.warning(
+                    "STAFF: failed reconciling DM %s for %s",
+                    room_id,
+                    customer_user,
+                    exc_info=True,
+                )
+
+    async def prune_pinned_links_for_dm(
+        self, room_id: str, staff_user: str
+    ) -> Dict[str, Any]:
+        """Unpin and stealth-redact a tracked pinned-links message in `room_id`
+        (used when pruning Classic-only DMs or when all widgets are deleted)."""
+        tracked = await self._store.dm_pinned_link_get(room_id)
+        if tracked is None:
+            return {"room_id": room_id, "status": "noop", "event_id": None}
+
+        old_event_id = tracked["event_id"]
+        sender = tracked.get("staff_user") or staff_user
+        try:
+            await self._remove_event_from_pins(room_id, sender, old_event_id)
+        except Exception:
+            logger.warning(
+                "STAFF: failed unpinning %s in %s during prune",
+                old_event_id,
+                room_id,
+                exc_info=True,
+            )
+        try:
+            await stealth_redact_event(
+                self._hs,
+                self._store,
+                old_event_id,
+                edited_by="staff_pinned_links_prune",
+                room_id_hint=room_id,
+            )
+        except Exception:
+            logger.warning(
+                "STAFF: failed stealth-redacting pruned pinned link %s in %s",
+                old_event_id,
+                room_id,
+                exc_info=True,
+            )
+        await self._store.dm_pinned_link_delete(room_id)
+        return {
+            "room_id": room_id,
+            "status": "pruned",
+            "event_id": old_event_id,
+        }
+
     async def _inject_widgets_for_staff(
         self, room_id: str, staff_user: str
     ) -> None:
@@ -370,25 +469,11 @@ class WidgetInjector:
             return
         self._injecting_rooms.add(room_id)
         try:
-            # === AGENT P ===
-            # Group-scoped: general_widgets only get injected if THIS staff
-            # is in a group that contains them.  Custom widgets remain
-            # per-owner.  `widget_ids_for_user_via_groups` is a single
-            # round-trip SELECT joining the membership + widget join tables.
-            #
-            # Group-scoped widgets: Nếu staff đã được xếp vào group, chỉ inject các widget
-            # thuộc group của staff đó. Nếu staff chưa được xếp vào group nào thì fallback
-            # inject toàn bộ general_widgets.
             widgets_dict = await self.desired_widgets_for_staff(staff_user)
             widgets = list(widgets_dict.values())
-            # === END AGENT P ===
 
-            staff_cfg = getattr(self._hs.config, "staff", None)
-            inject_widgets = bool(
-                getattr(staff_cfg, "staff_inject_widgets", True)
-            )
-            inject_pinned_links = bool(
-                getattr(staff_cfg, "staff_inject_pinned_links", True)
+            inject_widgets, inject_pinned_links = await self.get_dm_delivery_targets(
+                room_id, staff_user
             )
 
             if inject_widgets:
@@ -639,24 +724,7 @@ class WidgetInjector:
 
         if built is None:
             if tracked is not None:
-                old_event_id = tracked["event_id"]
-                sender = tracked.get("staff_user") or staff_user
-                try:
-                    await self._remove_event_from_pins(
-                        room_id, sender, old_event_id
-                    )
-                except Exception:
-                    logger.warning(
-                        "STAFF: failed unpinning empty link list in %s",
-                        room_id,
-                        exc_info=True,
-                    )
-                await self._store.dm_pinned_link_delete(room_id)
-                return {
-                    "room_id": room_id,
-                    "status": "pruned",
-                    "event_id": old_event_id,
-                }
+                return await self.prune_pinned_links_for_dm(room_id, staff_user)
             return {"room_id": room_id, "status": "noop", "event_id": None}
 
         msg_content, content_hash = built

@@ -179,15 +179,29 @@ async def _widget_update_impl(
                     "status": "error",
                     "reason": repr(e),
                 })
-            if inj is not None and inject_pinned_links and inst.get("room_id") and inst.get("injected_by"):
+
+        if inj is not None and inject_pinned_links:
+            owner_filter = (
+                None
+                if updated.get("widget_type") == "general_widget"
+                else updated.get("owner_user_id")
+            )
+            pinned_rows = await servlet.store.dm_pinned_links_list(
+                staff_user=owner_filter
+            )
+            for p_row in pinned_rows:
+                rid = p_row.get("room_id")
+                s_user = p_row.get("staff_user")
+                if not rid or not s_user:
+                    continue
                 try:
-                    await inj.sync_pinned_links_for_dm(
-                        inst["room_id"], inst["injected_by"]
-                    )
+                    _, want_pin = await inj.get_dm_delivery_targets(rid, s_user)
+                    if want_pin:
+                        await inj.sync_pinned_links_for_dm(rid, s_user)
                 except Exception:
                     logger.warning(
                         "STAFF: failed updating pinned links in room %s on widget update",
-                        inst.get("room_id"),
+                        rid,
                         exc_info=True,
                     )
 
@@ -269,20 +283,28 @@ class StaffWidgetDeleteServlet(StaffRestServlet):
                                 "reason": repr(e)})
 
         # Now drop the rows.
+        owner_filter = (
+            None
+            if widget.get("widget_type") == "general_widget"
+            else widget.get("owner_user_id")
+        )
         await self.store.widget_delete(widget_id)
         inj = getattr(self.hs, "_staff_widget_injector", None)
         staff_cfg = getattr(self.hs.config, "staff", None)
         if inj is not None and bool(getattr(staff_cfg, "staff_inject_pinned_links", True)):
-            for inst in unique_instances:
-                if inst.get("room_id") and inst.get("injected_by"):
+            pinned_rows = await self.store.dm_pinned_links_list(
+                staff_user=owner_filter
+            )
+            for p_row in pinned_rows:
+                rid = p_row.get("room_id")
+                s_user = p_row.get("staff_user")
+                if rid and s_user:
                     try:
-                        await inj.sync_pinned_links_for_dm(
-                            inst["room_id"], inst["injected_by"]
-                        )
+                        await inj.sync_pinned_links_for_dm(rid, s_user)
                     except Exception:
                         logger.warning(
                             "STAFF: failed refreshing pinned links in %s after widget delete",
-                            inst.get("room_id"),
+                            rid,
                             exc_info=True,
                         )
         return 200, {"widget_id": widget_id, "removed": removed}

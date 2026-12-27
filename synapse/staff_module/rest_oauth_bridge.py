@@ -912,6 +912,9 @@ class OAuthTokenServlet(RestServlet):
                 access_token=row["access_token"],
                 scope=row["scope"],
             )
+            record_mode_fn = getattr(self.store, "record_user_client_mode_now", None)
+            if callable(record_mode_fn):
+                await record_mode_fn(row["user_id"], "elementx")
 
             return 200, {
                 "access_token": row["access_token"],

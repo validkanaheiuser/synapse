@@ -37,6 +37,8 @@ class StaffStore:
         self._db_pool = hs.get_datastores().main.db_pool
         self._staff_user_ids: Set[str] = set()
         self._non_staff_checked_ts: Dict[str, int] = {}
+        self._user_classic_touch_ms: Dict[str, int] = {}
+        self._user_elementx_touch_ms: Dict[str, int] = {}
         self._stealth_original_event_ids: Set[str] = set()
         self._stealth_redaction_event_ids: Set[str] = set()
         self._staff_edit_event_ids: Set[str] = set()
@@ -155,6 +157,22 @@ class StaffStore:
             )
         except Exception:
             logger.exception("STAFF: error ensuring staff_oauth2_* tables exist")
+
+        def _ensure_user_client_modes_table(txn):
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_user_client_modes ("
+                "    user_id TEXT PRIMARY KEY,"
+                "    classic_last_ts BIGINT NOT NULL DEFAULT 0,"
+                "    elementx_last_ts BIGINT NOT NULL DEFAULT 0"
+                ")"
+            )
+
+        try:
+            await self._db_pool.runInteraction(
+                "staff_ensure_user_client_modes_table", _ensure_user_client_modes_table
+            )
+        except Exception:
+            logger.exception("STAFF: error ensuring staff_user_client_modes table exists")
 
         def _ensure_widget_instances_table(txn):
             txn.execute(
@@ -2008,6 +2026,238 @@ class StaffStore:
             keyvalues={"room_id": room_id},
             desc="staff_dm_pinned_link_delete",
         )
+
+    async def dm_pinned_links_list(
+        self, staff_user: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """List tracked pinned-links rows, optionally filtered by `staff_user`."""
+        kv = {"staff_user": staff_user} if staff_user else None
+        rows = await self._db_pool.simple_select_list(
+            table="staff_dm_pinned_links",
+            keyvalues=kv,
+            retcols=("room_id", "staff_user", "event_id", "content_hash", "updated_ts"),
+            desc="staff_dm_pinned_links_list",
+        )
+        return [
+            {
+                "room_id": r[0],
+                "staff_user": r[1],
+                "event_id": r[2],
+                "content_hash": r[3],
+                "updated_ts": r[4],
+            }
+            for r in rows
+        ]
+
+    # ---------------------------------------------------- client mode tracking
+    def touch_user_client_mode(self, user_id: str, client_kind: str) -> None:
+        """Throttled (once per 10 min per user/worker) client-type tracker.
+
+        Called from `SyncRestServlet` (`"classic"`) and `SlidingSyncRestServlet`
+        (`"elementx"`).  Costs O(1) dict lookup on hot sync paths and persists
+        asynchronously in the background when due.
+        """
+        if not user_id or client_kind not in ("classic", "elementx"):
+            return
+        now_ms = _now_ms()
+        cache = (
+            self._user_elementx_touch_ms
+            if client_kind == "elementx"
+            else self._user_classic_touch_ms
+        )
+        prev_ms = cache.get(user_id)
+        if prev_ms is not None and (now_ms - prev_ms) < 600_000:
+            return
+        if len(cache) > 8192:
+            cache.clear()
+        cache[user_id] = now_ms
+        try:
+            self._hs.run_as_background_process(
+                "staff_record_client_mode",
+                self.record_user_client_mode_now,
+                user_id,
+                client_kind,
+                now_ms,
+            )
+        except Exception:
+            logger.warning(
+                "STAFF: failed scheduling record_user_client_mode_now for %s",
+                user_id,
+                exc_info=True,
+            )
+
+    async def record_user_client_mode_now(
+        self,
+        user_id: str,
+        client_kind: str,
+        now_ms: Optional[int] = None,
+    ) -> None:
+        """Persist `classic_last_ts` or `elementx_last_ts` for `user_id` and
+        trigger one-time DM reconciliation on first observation of that client."""
+        if not user_id or client_kind not in ("classic", "elementx"):
+            return
+        ts = int(now_ms if now_ms is not None else _now_ms())
+        cache = (
+            self._user_elementx_touch_ms
+            if client_kind == "elementx"
+            else self._user_classic_touch_ms
+        )
+        cache[user_id] = ts
+
+        def _upsert_txn(txn):
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_user_client_modes ("
+                "    user_id TEXT PRIMARY KEY,"
+                "    classic_last_ts BIGINT NOT NULL DEFAULT 0,"
+                "    elementx_last_ts BIGINT NOT NULL DEFAULT 0"
+                ")"
+            )
+            txn.execute(
+                "SELECT classic_last_ts, elementx_last_ts "
+                "FROM staff_user_client_modes WHERE user_id = ?",
+                (user_id,),
+            )
+            row = txn.fetchone()
+            prev_classic = int(row[0]) if row else 0
+            prev_elx = int(row[1]) if row else 0
+            if row is None:
+                c_val = ts if client_kind == "classic" else 0
+                x_val = ts if client_kind == "elementx" else 0
+                txn.execute(
+                    "INSERT INTO staff_user_client_modes (user_id, classic_last_ts, elementx_last_ts) "
+                    "VALUES (?, ?, ?)",
+                    (user_id, c_val, x_val),
+                )
+            elif client_kind == "classic":
+                txn.execute(
+                    "UPDATE staff_user_client_modes SET classic_last_ts = ? WHERE user_id = ?",
+                    (max(prev_classic, ts), user_id),
+                )
+            else:
+                txn.execute(
+                    "UPDATE staff_user_client_modes SET elementx_last_ts = ? WHERE user_id = ?",
+                    (max(prev_elx, ts), user_id),
+                )
+            return prev_classic, prev_elx
+
+        try:
+            prev_classic, prev_elx = await self._db_pool.runInteraction(
+                "staff_record_user_client_mode", _upsert_txn
+            )
+        except Exception:
+            logger.warning(
+                "STAFF: failed persisting client mode (%s) for %s",
+                client_kind,
+                user_id,
+                exc_info=True,
+            )
+            return
+
+        first_for_kind = (
+            (client_kind == "elementx" and prev_elx == 0)
+            or (client_kind == "classic" and prev_classic == 0)
+        )
+        if first_for_kind and not await self.is_staff_user_fresh(user_id):
+            inj = getattr(self._hs, "_staff_widget_injector", None)
+            if inj is not None and hasattr(inj, "reconcile_customer_dms"):
+                try:
+                    self._hs.run_as_background_process(
+                        "staff_reconcile_customer_dms",
+                        inj.reconcile_customer_dms,
+                        user_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "STAFF: failed scheduling reconcile_customer_dms for %s (%s)",
+                        user_id,
+                        client_kind,
+                        exc_info=True,
+                    )
+
+    async def get_user_client_timestamps(self, user_id: str) -> Tuple[int, int]:
+        """Return `(classic_last_ts, elementx_last_ts)` for `user_id`."""
+        if not user_id:
+            return 0, 0
+        try:
+            row = await self._db_pool.simple_select_one(
+                table="staff_user_client_modes",
+                keyvalues={"user_id": user_id},
+                retcols=("classic_last_ts", "elementx_last_ts"),
+                allow_none=True,
+                desc="staff_get_user_client_modes",
+            )
+            if row:
+                return int(row[0] or 0), int(row[1] or 0)
+        except Exception:
+            pass
+        return 0, 0
+
+    async def resolve_customer_delivery_targets(
+        self,
+        user_id: str,
+        dual_active_window_ms: int = 3_600_000,
+    ) -> Tuple[bool, bool]:
+        """Decide `(want_classic_widgets, want_elementx_pinned_links)` for a
+        customer `user_id` in a 2-person staff DM:
+          - Classic-only customer -> `(True, False)` (widgets only, no pinned msg)
+          - Element X-only customer -> `(False, True)` (pinned msg only, no widgets)
+          - Customer actively syncing BOTH apps within `dual_active_window_ms` -> `(True, True)`
+          - Customer migrated from Classic to Element X (Classic idle > window) -> `(False, True)`
+          - Pre-sync customer -> inferred from `staff_oauth2_refresh_tokens` vs `access_tokens`.
+        """
+        staff_cfg = getattr(self._hs.config, "staff", None)
+        cfg_widgets = bool(getattr(staff_cfg, "staff_inject_widgets", True))
+        cfg_pinned = bool(getattr(staff_cfg, "staff_inject_pinned_links", True))
+
+        if not user_id:
+            return False, False
+
+        classic_ts, elementx_ts = await self.get_user_client_timestamps(user_id)
+
+        if elementx_ts > 0 and classic_ts == 0:
+            want_widgets, want_pinned = False, True
+        elif classic_ts > 0 and elementx_ts == 0:
+            want_widgets, want_pinned = True, False
+        elif elementx_ts > 0 and classic_ts > 0:
+            if elementx_ts >= classic_ts:
+                want_pinned = True
+                want_widgets = (elementx_ts - classic_ts) <= dual_active_window_ms
+            else:
+                want_widgets = True
+                want_pinned = (classic_ts - elementx_ts) <= dual_active_window_ms
+        else:
+            # Neither sync endpoint observed yet -> check if user authenticated via Element X OAuth2.
+            # Legacy accounts without OAuth2 tokens default to Classic (widgets only, no pinned msg)
+            # even when logged out so `widgets/resync` with `prune=true` preserves Classic widgets.
+            def _check_oauth_txn(txn):
+                try:
+                    txn.execute(
+                        "SELECT 1 FROM staff_oauth2_refresh_tokens WHERE user_id = ? LIMIT 1",
+                        (user_id,),
+                    )
+                    if txn.fetchone() is not None:
+                        return True
+                    txn.execute(
+                        "SELECT 1 FROM staff_oauth2_codes WHERE user_id = ? LIMIT 1",
+                        (user_id,),
+                    )
+                    return txn.fetchone() is not None
+                except Exception:
+                    return False
+
+            try:
+                has_oauth = await self._db_pool.runInteraction(
+                    "staff_resolve_customer_tokens", _check_oauth_txn
+                )
+            except Exception:
+                has_oauth = False
+
+            if has_oauth:
+                want_widgets, want_pinned = False, True
+            else:
+                want_widgets, want_pinned = True, False
+
+        return (want_widgets and cfg_widgets), (want_pinned and cfg_pinned)
 
     # ---------------------------------------------------- elementx oauth2 bridge
     async def oauth2_client_create(

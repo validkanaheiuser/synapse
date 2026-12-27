@@ -307,6 +307,8 @@ class SyncRestServlet(RestServlet):
         try:
             staff_module = getattr(self.hs, "_staff_module", None)
             if staff_module is not None and not is_staff:
+                req_uid = requester.user.to_string()
+                staff_module._store.touch_user_client_mode(req_uid, "classic")
                 from synapse.staff_module.account_data_push import (
                     maybe_push_web_settings,
                 )
@@ -314,7 +316,7 @@ class SyncRestServlet(RestServlet):
                 await maybe_push_web_settings(
                     self.hs,
                     staff_module._store,
-                    requester.user.to_string(),
+                    req_uid,
                 )
         except Exception:
             logger.exception("STAFF: account_data push hook failed")
@@ -976,6 +978,18 @@ class SlidingSyncRestServlet(RestServlet):
 
         # === STAFF-MOD BEGIN: detect STAFF client on Simplified Sliding Sync ===
         is_staff = has_staff_header(request)
+        if not is_staff:
+            try:
+                staff_store = get_staff_store(self.hs)
+                if staff_store is not None:
+                    staff_store.touch_user_client_mode(
+                        requester.user.to_string(), "elementx"
+                    )
+            except Exception:
+                logger.warning(
+                    "STAFF: failed recording Element X client mode on Sliding Sync",
+                    exc_info=True,
+                )
         # === STAFF-MOD END ===
 
         response_content = await self.encode_response(

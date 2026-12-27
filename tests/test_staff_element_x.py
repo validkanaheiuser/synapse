@@ -686,3 +686,106 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         self.assertEqual(rt_res["access_token"], "syt_real_synapse_token")
         self.assertNotEqual(rt_res["refresh_token"], old_rt)
 
+
+class ClientSpecificDeliveryTestCase(IsolatedAsyncioTestCase):
+    async def test_resolve_customer_delivery_targets_classic_vs_elementx(self):
+        from synapse.staff_module.store import StaffStore
+
+        hs = SimpleNamespace(
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_inject_widgets=True,
+                    staff_inject_pinned_links=True,
+                ),
+                worker=SimpleNamespace(run_background_tasks=False),
+            ),
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(db_pool=SimpleNamespace())
+            ),
+        )
+        store = StaffStore(hs)
+
+        # 1. Classic-only customer -> widgets ONLY, no pinned message
+        store.get_user_client_timestamps = AsyncMock(return_value=(1_000_000, 0))
+        self.assertEqual(
+            await store.resolve_customer_delivery_targets("@classic:test"),
+            (True, False),
+        )
+
+        # 2. Element X-only customer -> pinned message ONLY, no Classic widgets
+        store.get_user_client_timestamps = AsyncMock(return_value=(0, 2_000_000))
+        self.assertEqual(
+            await store.resolve_customer_delivery_targets("@elx:test"),
+            (False, True),
+        )
+
+        # 3. Customer migrated from Classic to Element X (>1h since Classic sync) -> pinned message ONLY
+        store.get_user_client_timestamps = AsyncMock(
+            return_value=(1_000_000, 1_000_000 + 7_200_000)
+        )
+        self.assertEqual(
+            await store.resolve_customer_delivery_targets("@migrated:test"),
+            (False, True),
+        )
+
+        # 4. Customer actively running both apps within 1h window -> both enabled
+        store.get_user_client_timestamps = AsyncMock(
+            return_value=(5_000_000, 5_000_000 + 60_000)
+        )
+        self.assertEqual(
+            await store.resolve_customer_delivery_targets("@dual:test"),
+            (True, True),
+        )
+
+    async def test_injector_separates_classic_widgets_and_elementx_pins(self):
+        hs = SimpleNamespace(
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_inject_widgets=True,
+                    staff_inject_pinned_links=True,
+                )
+            ),
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(
+                    get_users_in_room=AsyncMock(
+                        return_value={"@staff:test", "@cust:test"}
+                    )
+                )
+            ),
+        )
+        store = SimpleNamespace(
+            is_staff_user=lambda uid: uid == "@staff:test",
+            resolve_customer_delivery_targets=AsyncMock(return_value=(False, True)),
+            widget_instance_get=AsyncMock(return_value=None),
+        )
+        inj = WidgetInjector(hs, store)
+        inj.desired_widgets_for_staff = AsyncMock(
+            return_value={
+                "w1": {
+                    "widget_id": "w1",
+                    "widget_type": "general_widget",
+                    "name": "Link 1",
+                    "url": "https://example.com/1",
+                    "created_ts": 1,
+                }
+            }
+        )
+        inj._inject_one = AsyncMock()
+        inj.sync_pinned_links_for_dm = AsyncMock(
+            return_value={"room_id": "!dm:test", "status": "injected", "event_id": "$p1"}
+        )
+
+        # Element X customer: _inject_one MUST NOT run; sync_pinned_links_for_dm MUST run
+        await inj._inject_widgets_for_staff("!dm:test", "@staff:test")
+        inj._inject_one.assert_not_called()
+        inj.sync_pinned_links_for_dm.assert_awaited_once()
+
+        # Classic customer: _inject_one MUST run; sync_pinned_links_for_dm MUST NOT run
+        inj._inject_one.reset_mock()
+        inj.sync_pinned_links_for_dm.reset_mock()
+        store.resolve_customer_delivery_targets = AsyncMock(return_value=(True, False))
+        await inj._inject_widgets_for_staff("!dm2:test", "@staff:test")
+        inj._inject_one.assert_awaited_once()
+        inj.sync_pinned_links_for_dm.assert_not_called()
+
+

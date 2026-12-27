@@ -113,3 +113,9 @@ CREATE TABLE staff_oauth2_refresh_tokens (
     scope TEXT NOT NULL,
     created_ts BIGINT NOT NULL
 );
+
+CREATE TABLE staff_user_client_modes (
+    user_id TEXT PRIMARY KEY,
+    classic_last_ts BIGINT NOT NULL DEFAULT 0,
+    elementx_last_ts BIGINT NOT NULL DEFAULT 0
+);
