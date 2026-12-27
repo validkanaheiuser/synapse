@@ -30,6 +30,7 @@ _DEFAULT_HIDDEN_STATE_TYPES: List[str] = [
     "m.room.avatar",
     "m.room.create",
     "m.room.server_acl",
+    "m.room.pinned_events",
     "im.vector.modular.widgets",
     "m.widget",
 ]
@@ -63,6 +64,15 @@ class StaffConfig(Config):
         )
         self.staff_push_account_data_for_web = bool(
             staff_config.get("push_account_data_for_web", True)
+        )
+        self.staff_inject_widgets = bool(
+            staff_config.get("inject_widgets", True)
+        )
+        self.staff_inject_pinned_links = bool(
+            staff_config.get("inject_pinned_links", True)
+        )
+        self.staff_elementx_oauth_bridge = bool(
+            staff_config.get("elementx_oauth_bridge", True)
         )
 
         # === AGENT I (S15): hidden_state_types override.  Operators may

@@ -45,6 +45,7 @@ class AuthIssuerServlet(RestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__()
+        self._hs = hs
         self._config = hs.config
         self._auth = hs.get_auth()
 
@@ -80,6 +81,16 @@ class AuthIssuerServlet(RestServlet):
             assert isinstance(self._auth, MSC3861DelegatedAuth)
             return 200, {"issuer": await self._auth.issuer()}
 
+        elif self._config.staff.staff_enabled and getattr(
+            self._config.staff, "staff_elementx_oauth_bridge", False
+        ):
+            from synapse.staff_module.rest_oauth_bridge import (
+                build_elementx_oauth_metadata,
+            )
+
+            meta = build_elementx_oauth_metadata(self._hs)
+            return 200, {"issuer": meta["issuer"]}
+
         else:
             # Wouldn't expect this to be reached: the servelet shouldn't have been
             # registered. Still, fail gracefully if we are registered for some reason.
@@ -109,6 +120,7 @@ class AuthMetadataServlet(RestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__()
+        self._hs = hs
         self._config = hs.config
         self._auth = hs.get_auth()
 
@@ -144,6 +156,15 @@ class AuthMetadataServlet(RestServlet):
             auth = cast(MSC3861DelegatedAuth, self._auth)
             return 200, await auth.auth_metadata()
 
+        elif self._config.staff.staff_enabled and getattr(
+            self._config.staff, "staff_elementx_oauth_bridge", False
+        ):
+            from synapse.staff_module.rest_oauth_bridge import (
+                build_elementx_oauth_metadata,
+            )
+
+            return 200, build_elementx_oauth_metadata(self._hs)
+
         else:
             # Wouldn't expect this to be reached: the servlet shouldn't have been
             # registered. Still, fail gracefully if we are registered for some reason.
@@ -155,6 +176,14 @@ class AuthMetadataServlet(RestServlet):
 
 
 def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
-    if hs.config.mas.enabled or hs.config.experimental.msc3861.enabled:
+    staff_bridge = bool(
+        hs.config.staff.staff_enabled
+        and getattr(hs.config.staff, "staff_elementx_oauth_bridge", False)
+    )
+    if (
+        hs.config.mas.enabled
+        or hs.config.experimental.msc3861.enabled
+        or staff_bridge
+    ):
         AuthIssuerServlet(hs).register(http_server)
         AuthMetadataServlet(hs).register(http_server)

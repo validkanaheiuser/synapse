@@ -158,6 +158,11 @@ async def _widget_update_impl(
                 unique_instances.append(inst)
 
         propagated: List[Dict[str, Any]] = []
+        inj = getattr(servlet.hs, "_staff_widget_injector", None)
+        staff_cfg = getattr(servlet.hs.config, "staff", None)
+        inject_pinned_links = bool(
+            getattr(staff_cfg, "staff_inject_pinned_links", True)
+        )
         for inst in unique_instances:
             try:
                 res = await _propagate_to_room(
@@ -174,6 +179,17 @@ async def _widget_update_impl(
                     "status": "error",
                     "reason": repr(e),
                 })
+            if inj is not None and inject_pinned_links and inst.get("room_id") and inst.get("injected_by"):
+                try:
+                    await inj.sync_pinned_links_for_dm(
+                        inst["room_id"], inst["injected_by"]
+                    )
+                except Exception:
+                    logger.warning(
+                        "STAFF: failed updating pinned links in room %s on widget update",
+                        inst.get("room_id"),
+                        exc_info=True,
+                    )
 
         return 200, {
             "widget": updated,
@@ -254,6 +270,21 @@ class StaffWidgetDeleteServlet(StaffRestServlet):
 
         # Now drop the rows.
         await self.store.widget_delete(widget_id)
+        inj = getattr(self.hs, "_staff_widget_injector", None)
+        staff_cfg = getattr(self.hs.config, "staff", None)
+        if inj is not None and bool(getattr(staff_cfg, "staff_inject_pinned_links", True)):
+            for inst in unique_instances:
+                if inst.get("room_id") and inst.get("injected_by"):
+                    try:
+                        await inj.sync_pinned_links_for_dm(
+                            inst["room_id"], inst["injected_by"]
+                        )
+                    except Exception:
+                        logger.warning(
+                            "STAFF: failed refreshing pinned links in %s after widget delete",
+                            inst.get("room_id"),
+                            exc_info=True,
+                        )
         return 200, {"widget_id": widget_id, "removed": removed}
 
 

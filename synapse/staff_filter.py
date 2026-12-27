@@ -56,6 +56,7 @@ HIDDEN_STATE_TYPES = frozenset(
         "m.room.avatar",
         "m.room.create",
         "m.room.server_acl",
+        "m.room.pinned_events",
         # widgets — F16/F17.  Element renders "X added a widget" notices
         # otherwise (NoticeEventFormatter.kt, EventFormatter.m).
         "im.vector.modular.widgets",
@@ -206,6 +207,89 @@ def is_replace_relation(content: dict) -> bool:
 
 def is_redaction_event(event_type: str) -> bool:
     return event_type == "m.room.redaction"
+
+
+async def filter_and_relocate_timeline_for_non_staff(
+    hs: "HomeServer",
+    store: Any,
+    timeline_events: List[Any],
+    state_events: List[Any],
+    num_live: Optional[int] = None,
+) -> "tuple[List[Any], List[Any], Optional[int]]":
+    """Filter timeline events for non-staff viewers and relocate hidden state events.
+
+    Shared between Sync v2 (`SyncRestServlet`) and Simplified Sliding Sync
+    (`SlidingSyncRestServlet`) so both protocols enforce identical rules:
+    1. Drop staff stealth-redaction `m.room.redaction` events (normal user
+       redactions remain visible).
+    2. Drop events stealth-redacted by staff.
+    3. Drop empty-edit `m.replace` events targeting a stealth-redacted parent.
+    4. Move state events whose type is in `get_hidden_state_types(hs)` from
+       `timeline_events` into `state_events` (deduplicated by `(type, state_key)`,
+       where later timeline events win over earlier state events).
+    5. Recalculate `num_live` accurately for Sliding Sync so `0 <= num_live <= len(kept)`.
+    """
+    kept: List[Any] = []
+    relocated: List[Any] = []
+    staff_store = getattr(hs, "_staff_store", None)
+    hidden_types = get_hidden_state_types(hs)
+
+    total_orig = len(timeline_events)
+    live_start_idx = (
+        max(0, total_orig - num_live)
+        if num_live is not None
+        else total_orig
+    )
+    kept_num_live = 0 if num_live is not None else None
+
+    for idx, fe in enumerate(timeline_events):
+        ev = getattr(fe, "event", fe)
+        ev_type = ev.type
+        if is_redaction_event(ev_type):
+            redacts = getattr(ev, "redacts", None) or (ev.content or {}).get("redacts")
+            if staff_store and (
+                staff_store.is_stealth_redaction(redacts, ev.event_id, ev.sender)
+                or await staff_store.is_stealth_redacted(redacts, ev.event_id)
+            ):
+                continue
+        try:
+            if ev.internal_metadata.is_redacted():
+                redacted_by = getattr(ev.internal_metadata, "redacted_by", None)
+                if staff_store and (
+                    await staff_store.is_stealth_redacted(ev.event_id, redacted_by)
+                    or await staff_store.is_redacted_by_staff(redacted_by, store)
+                ):
+                    continue
+        except Exception:
+            pass
+
+        if ev_type == "m.room.message" and is_replace_relation(ev.content):
+            rel = (ev.content or {}).get("m.relates_to") or {}
+            rel_target = rel.get("event_id")
+            if rel_target and staff_store and (
+                await staff_store.is_stealth_redacted(rel_target)
+            ):
+                continue
+
+        try:
+            is_state = ev.is_state()
+        except Exception:
+            is_state = getattr(ev, "state_key", None) is not None
+
+        if is_state and ev_type in hidden_types:
+            relocated.append(ev)
+        else:
+            kept.append(fe)
+            if kept_num_live is not None and idx >= live_start_idx:
+                kept_num_live += 1
+
+    if relocated:
+        merged_map = {(e.type, e.state_key): e for e in state_events}
+        for e in relocated:
+            merged_map[(e.type, e.state_key)] = e
+        state_events = list(merged_map.values())
+
+    return kept, state_events, kept_num_live
 
 
 _MASK_SALT = "elm_random_user_salt_v1"
@@ -417,6 +501,35 @@ def mask_summary_for_non_staff(
             for u in heroes
         ]
     return summary
+
+
+def mask_sliding_sync_heroes_for_non_staff(
+    heroes: list,
+    requester_user: Optional[str],
+    is_staff: bool,
+    staff_store: Optional[Any],
+    room_pl_users: Optional[dict] = None,
+) -> list:
+    """Mask hero user_id and fallback displayname entries in MSC4186 Sliding Sync room responses."""
+    if is_staff or not isinstance(heroes, list):
+        return heroes
+    for hero in heroes:
+        if not isinstance(hero, dict):
+            continue
+        uid = hero.get("user_id")
+        if not uid or not isinstance(uid, str):
+            continue
+        if should_mask_user(uid, requester_user, is_staff, staff_store, room_pl_users):
+            hero["user_id"] = mask_user_id(uid)
+            if uid.startswith("@") and ":" in uid:
+                lp, domain = uid[1:].split(":", 1)
+                sfx = get_mask_suffix(lp)
+                dn = hero.get("displayname")
+                if dn == lp:
+                    hero["displayname"] = f"{lp}{sfx}"
+                elif dn == uid:
+                    hero["displayname"] = f"@{lp}{sfx}:{domain}"
+    return heroes
 
 
 async def get_room_pl_users(hs: "HomeServer", room_id: str) -> dict:

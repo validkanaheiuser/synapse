@@ -12,11 +12,14 @@
 # system messages never appear.
 #
 
+import hashlib
+import html
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from .forge import send_event_as
+from .forge import send_event_as, send_replace_edit_as
+from .pin_blocker import PINNED_EVENTS_TYPE
 from .widget_payload import build_widget_state_content
 
 if TYPE_CHECKING:
@@ -30,6 +33,54 @@ logger = logging.getLogger(__name__)
 # We use the type element-web supports (`im.vector.modular.widgets`).
 # element-android and element-ios both accept this AND the newer m.widget.
 WIDGET_EVENT_TYPE = "im.vector.modular.widgets"
+
+
+def build_pinned_links_message_content(
+    widgets: Iterable[Dict[str, Any]],
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    """Build `(m.room.message content, sha256 content_hash)` from staff widgets.
+
+    Formats links as `"Link 1 | Link 2 | Link 3"` with embedded HTML `<a>` tags
+    so Element X (Android & iOS) and Element Classic render clickable links in
+    both the timeline and the Pinned Messages banner.  Returns None when there
+    are no valid HTTP(S) widgets.
+    """
+    ordered = sorted(
+        widgets,
+        key=lambda w: (
+            0 if w.get("widget_type") == "general_widget" else 1,
+            int(w.get("created_ts") or 0),
+            str(w.get("widget_id") or ""),
+        ),
+    )
+    items: List[Tuple[str, str]] = []
+    for w in ordered:
+        name = str(w.get("name") or "").strip()
+        url = str(w.get("url") or "").strip()
+        if not name:
+            continue
+        if not (url.startswith("http://") or url.startswith("https://")):
+            continue
+        items.append((name, url))
+
+    if not items:
+        return None
+
+    plain_body = " | ".join(name for name, _ in items)
+    html_body = " | ".join(
+        f'<a href="{html.escape(url, quote=True)}">{html.escape(name, quote=False)}</a>'
+        for name, url in items
+    )
+    content: Dict[str, Any] = {
+        "msgtype": "m.text",
+        "body": plain_body,
+        "format": "org.matrix.custom.html",
+        "formatted_body": html_body,
+    }
+    digest = hashlib.sha256(
+        f"{plain_body}\n{html_body}".encode("utf-8")
+    ).hexdigest()
+    return content, digest
 
 
 class WidgetInjector:
@@ -326,34 +377,387 @@ class WidgetInjector:
             widgets = list(widgets_dict.values())
             # === END AGENT P ===
 
-            for w in widgets:
-                wid = w["widget_id"]
-                existing = await self._store.widget_instance_get(
-                    wid, room_id
-                )
-                if existing is not None:
-                    continue  # already injected into this room
+            staff_cfg = getattr(self._hs.config, "staff", None)
+            inject_widgets = bool(
+                getattr(staff_cfg, "staff_inject_widgets", True)
+            )
+            inject_pinned_links = bool(
+                getattr(staff_cfg, "staff_inject_pinned_links", True)
+            )
 
-                # Double check room state directly: if the widget is already active in the room,
-                # record it in store and never send a duplicate state event into the room timeline!
-                try:
-                    state_ev = await self._hs.get_storage_controllers().state.get_current_state_event(
-                        room_id, WIDGET_EVENT_TYPE, wid
+            if inject_widgets:
+                for w in widgets:
+                    wid = w["widget_id"]
+                    existing = await self._store.widget_instance_get(
+                        wid, room_id
                     )
-                    if state_ev is not None and bool(state_ev.content):
-                        await self._store.widget_instance_record(
-                            widget_id=wid,
-                            room_id=room_id,
-                            injected_by=staff_user,
-                            last_state_event_id=state_ev.event_id,
-                        )
-                        continue
-                except Exception:
-                    pass
+                    if existing is not None:
+                        continue  # already injected into this room
 
-                await self._inject_one(room_id, staff_user, w)
+                    # Double check room state directly: if the widget is already active in the room,
+                    # record it in store and never send a duplicate state event into the room timeline!
+                    try:
+                        state_ev = await self._hs.get_storage_controllers().state.get_current_state_event(
+                            room_id, WIDGET_EVENT_TYPE, wid
+                        )
+                        if state_ev is not None and bool(state_ev.content):
+                            await self._store.widget_instance_record(
+                                widget_id=wid,
+                                room_id=room_id,
+                                injected_by=staff_user,
+                                last_state_event_id=state_ev.event_id,
+                            )
+                            continue
+                    except Exception:
+                        pass
+
+                    await self._inject_one(room_id, staff_user, w)
+
+            if inject_pinned_links:
+                await self.sync_pinned_links_for_dm(
+                    room_id, staff_user, desired_widgets=widgets
+                )
         finally:
             self._injecting_rooms.discard(room_id)
+
+    async def enforce_dm_pin_power_levels(
+        self, room_id: str, staff_user: str
+    ) -> bool:
+        """Ensure staff has PL 100, non-staff DM peer has PL 0, and
+        `m.room.pinned_events` requires PL >= 50 so Element X hides Pin/Unpin
+        actions for the customer.  Returns True if a new `m.room.power_levels`
+        state event was sent.
+        """
+        state = self._hs.get_storage_controllers().state
+        main = self._hs.get_datastores().main
+
+        try:
+            members: Set[str] = set(await main.get_users_in_room(room_id))
+        except Exception:
+            members = set()
+
+        if staff_user not in members:
+            return False
+
+        other_users = [
+            u
+            for u in sorted(members)
+            if u != staff_user and not self._store.is_staff_user(u)
+        ]
+
+        try:
+            pl_ev = await state.get_current_state_event(
+                room_id, "m.room.power_levels", ""
+            )
+        except Exception:
+            pl_ev = None
+
+        try:
+            create_ev = await state.get_current_state_event(
+                room_id, "m.room.create", ""
+            )
+        except Exception:
+            create_ev = None
+
+        creators: Set[str] = set()
+        if create_ev is not None:
+            room_ver_id = str(
+                (create_ev.content or {}).get("room_version", "1")
+            )
+            try:
+                from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
+
+                room_ver_obj = KNOWN_ROOM_VERSIONS.get(room_ver_id)
+            except Exception:
+                room_ver_obj = None
+            if room_ver_obj and getattr(
+                room_ver_obj, "msc4289_creator_power_enabled", False
+            ):
+                creators.add(create_ev.sender)
+                extra_creators = (create_ev.content or {}).get(
+                    "additional_creators"
+                )
+                if isinstance(extra_creators, list):
+                    creators.update(
+                        x for x in extra_creators if isinstance(x, str)
+                    )
+
+        old_content: Dict[str, Any] = (
+            dict(pl_ev.content) if (pl_ev is not None and pl_ev.content) else {}
+        )
+        old_users: Dict[str, int] = {
+            str(u): int(lvl)
+            for u, lvl in (old_content.get("users") or {}).items()
+            if u not in creators
+        }
+        old_events: Dict[str, int] = {
+            str(k): int(lvl)
+            for k, lvl in (old_content.get("events") or {}).items()
+        }
+        users_default = int(old_content.get("users_default", 0))
+
+        new_users = dict(old_users)
+        if staff_user not in creators:
+            new_users[staff_user] = 100
+        for other_u in other_users:
+            if other_u not in creators:
+                new_users[other_u] = 0
+
+        new_events = dict(old_events)
+        current_pin_pl = int(new_events.get(PINNED_EVENTS_TYPE, 50))
+        new_events[PINNED_EVENTS_TYPE] = max(current_pin_pl, 50)
+
+        new_content = dict(old_content)
+        new_content["users"] = new_users
+        new_content["events"] = new_events
+
+        if pl_ev is not None and dict(pl_ev.content) == new_content:
+            return False
+
+        # Pick sender satisfying Matrix power-level auth rules:
+        # In trusted_private_chat DMs both members start at PL=100; Matrix does
+        # not let one PL=100 user lower another PL=100 user, only the user
+        # themselves can self-demote from 100 -> 0 while keeping staff at 100.
+        staff_old_pl = (
+            100
+            if staff_user in creators
+            else int(old_users.get(staff_user, users_default))
+        )
+        forge_sender = staff_user
+        for other_u in other_users:
+            if other_u in creators:
+                continue
+            other_old_pl = int(old_users.get(other_u, users_default))
+            if other_old_pl >= staff_old_pl and other_old_pl >= 50:
+                forge_sender = other_u
+                break
+
+        try:
+            await send_event_as(
+                self._hs,
+                sender=forge_sender,
+                room_id=room_id,
+                event_type="m.room.power_levels",
+                content=new_content,
+                state_key="",
+            )
+            return True
+        except Exception:
+            logger.exception(
+                "STAFF: failed to enforce DM pin power_levels in %s (sender=%s)",
+                room_id,
+                forge_sender,
+            )
+            return False
+
+    async def _ensure_event_pinned(
+        self, room_id: str, staff_user: str, event_id: str
+    ) -> bool:
+        """Ensure `event_id` is present in `m.room.pinned_events` for `room_id`."""
+        state = self._hs.get_storage_controllers().state
+        try:
+            pin_ev = await state.get_current_state_event(
+                room_id, PINNED_EVENTS_TYPE, ""
+            )
+        except Exception:
+            pin_ev = None
+
+        current_pinned: List[str] = []
+        if pin_ev is not None and isinstance(pin_ev.content, dict):
+            raw_list = pin_ev.content.get("pinned")
+            if isinstance(raw_list, list):
+                current_pinned = [x for x in raw_list if isinstance(x, str)]
+
+        if event_id in current_pinned:
+            return False
+
+        new_pinned = [event_id] + [x for x in current_pinned if x != event_id]
+        await send_event_as(
+            self._hs,
+            sender=staff_user,
+            room_id=room_id,
+            event_type=PINNED_EVENTS_TYPE,
+            content={"pinned": new_pinned},
+            state_key="",
+        )
+        return True
+
+    async def _remove_event_from_pins(
+        self, room_id: str, staff_user: str, event_id: str
+    ) -> bool:
+        """Remove `event_id` from `m.room.pinned_events` if present."""
+        state = self._hs.get_storage_controllers().state
+        try:
+            pin_ev = await state.get_current_state_event(
+                room_id, PINNED_EVENTS_TYPE, ""
+            )
+        except Exception:
+            pin_ev = None
+
+        if pin_ev is None or not isinstance(pin_ev.content, dict):
+            return False
+        raw_list = pin_ev.content.get("pinned")
+        if not isinstance(raw_list, list) or event_id not in raw_list:
+            return False
+
+        new_pinned = [
+            x for x in raw_list if isinstance(x, str) and x != event_id
+        ]
+        await send_event_as(
+            self._hs,
+            sender=staff_user,
+            room_id=room_id,
+            event_type=PINNED_EVENTS_TYPE,
+            content={"pinned": new_pinned},
+            state_key="",
+        )
+        return True
+
+    async def sync_pinned_links_for_dm(
+        self,
+        room_id: str,
+        staff_user: str,
+        desired_widgets: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Create, edit, or unpin the pinned links message for a 2-person staff DM
+        and lock customer pin/unpin power levels.
+        """
+        await self.enforce_dm_pin_power_levels(room_id, staff_user)
+
+        if desired_widgets is None:
+            widgets_dict = await self.desired_widgets_for_staff(staff_user)
+            desired_widgets = list(widgets_dict.values())
+
+        built = build_pinned_links_message_content(desired_widgets)
+        tracked = await self._store.dm_pinned_link_get(room_id)
+
+        if built is None:
+            if tracked is not None:
+                old_event_id = tracked["event_id"]
+                sender = tracked.get("staff_user") or staff_user
+                try:
+                    await self._remove_event_from_pins(
+                        room_id, sender, old_event_id
+                    )
+                except Exception:
+                    logger.warning(
+                        "STAFF: failed unpinning empty link list in %s",
+                        room_id,
+                        exc_info=True,
+                    )
+                await self._store.dm_pinned_link_delete(room_id)
+                return {
+                    "room_id": room_id,
+                    "status": "pruned",
+                    "event_id": old_event_id,
+                }
+            return {"room_id": room_id, "status": "noop", "event_id": None}
+
+        msg_content, content_hash = built
+        main = self._hs.get_datastores().main
+
+        # Verify tracked message still exists and was not redacted.
+        if tracked is not None:
+            try:
+                orig_ev = await main.get_event(
+                    tracked["event_id"], allow_none=True
+                )
+                if orig_ev is None or orig_ev.internal_metadata.is_redacted():
+                    tracked = None
+            except Exception:
+                tracked = None
+
+        if tracked is None:
+            try:
+                msg_ev = await send_event_as(
+                    self._hs,
+                    sender=staff_user,
+                    room_id=room_id,
+                    event_type="m.room.message",
+                    content=msg_content,
+                )
+                await self._ensure_event_pinned(
+                    room_id, staff_user, msg_ev.event_id
+                )
+                await self._store.dm_pinned_link_upsert(
+                    room_id=room_id,
+                    staff_user=staff_user,
+                    event_id=msg_ev.event_id,
+                    content_hash=content_hash,
+                )
+                return {
+                    "room_id": room_id,
+                    "status": "injected",
+                    "event_id": msg_ev.event_id,
+                }
+            except Exception as e:
+                logger.exception(
+                    "STAFF: failed injecting pinned links message into %s",
+                    room_id,
+                )
+                return {
+                    "room_id": room_id,
+                    "status": "error",
+                    "reason": repr(e),
+                }
+
+        pinned_ev_id = tracked["event_id"]
+        sender = tracked.get("staff_user") or staff_user
+
+        if tracked.get("content_hash") == content_hash:
+            try:
+                repinned = await self._ensure_event_pinned(
+                    room_id, sender, pinned_ev_id
+                )
+                return {
+                    "room_id": room_id,
+                    "status": "refreshed" if repinned else "noop",
+                    "event_id": pinned_ev_id,
+                }
+            except Exception as e:
+                logger.warning(
+                    "STAFF: failed ensuring pin on %s in %s: %r",
+                    pinned_ev_id,
+                    room_id,
+                    e,
+                )
+                return {
+                    "room_id": room_id,
+                    "status": "error",
+                    "reason": repr(e),
+                }
+
+        try:
+            await send_replace_edit_as(
+                self._hs,
+                sender=sender,
+                room_id=room_id,
+                original_event_id=pinned_ev_id,
+                new_content=msg_content,
+            )
+            await self._ensure_event_pinned(room_id, sender, pinned_ev_id)
+            await self._store.dm_pinned_link_upsert(
+                room_id=room_id,
+                staff_user=sender,
+                event_id=pinned_ev_id,
+                content_hash=content_hash,
+            )
+            return {
+                "room_id": room_id,
+                "status": "refreshed",
+                "event_id": pinned_ev_id,
+            }
+        except Exception as e:
+            logger.exception(
+                "STAFF: failed updating pinned links message %s in %s",
+                pinned_ev_id,
+                room_id,
+            )
+            return {
+                "room_id": room_id,
+                "status": "error",
+                "reason": repr(e),
+            }
 
     async def _inject_one(
         self, room_id: str, sender: str, widget: dict

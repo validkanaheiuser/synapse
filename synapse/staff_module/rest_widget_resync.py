@@ -148,6 +148,10 @@ class StaffWidgetResyncServlet(StaffRestServlet):
                 "refreshed": 0,
                 "noop": 0,
                 "pruned": 0,
+                "pinned_injected": 0,
+                "pinned_refreshed": 0,
+                "pinned_noop": 0,
+                "pinned_pruned": 0,
                 "errors": 0,
             },
             "details": [],
@@ -233,73 +237,113 @@ async def _run_resync(hs: "HomeServer", store: "StaffStore", job: Dict[str, Any]
                 res["rooms_scanned"] += 1
                 job["progress"]["rooms_scanned"] = res["rooms_scanned"]
 
-                # --- ensure every desired widget is present + current ---
-                for wid, widget in desired.items():
-                    inst = await store.widget_instance_get(wid, room_id)
-                    sender = (inst or {}).get("injected_by") or staff_user
-                    expected = build_widget_state_content(widget, sender)
-                    try:
-                        cur = await state.get_current_state_event(room_id, WIDGET_EVENT_TYPE, wid)
-                    except Exception:
-                        cur = None
-                    present = cur is not None and bool(cur.content)
+                staff_cfg = getattr(hs.config, "staff", None)
+                inject_widgets = bool(
+                    getattr(staff_cfg, "staff_inject_widgets", True)
+                )
+                inject_pinned_links = bool(
+                    getattr(staff_cfg, "staff_inject_pinned_links", True)
+                )
 
-                    if present and dict(cur.content) == expected:
-                        res["noop"] += 1
-                        if inst is None:
-                            await store.widget_instance_record(
-                                widget_id=wid, room_id=room_id,
-                                injected_by=sender, last_state_event_id=cur.event_id,
-                            )
-                        continue
-
-                    action = "refreshed" if present else "injected"
-                    try:
-                        ev = await send_event_as(
-                            hs, sender=sender, room_id=room_id,
-                            event_type=WIDGET_EVENT_TYPE, content=expected, state_key=wid,
-                        )
-                        await store.widget_instance_record(
-                            widget_id=wid, room_id=room_id,
-                            injected_by=sender, last_state_event_id=ev.event_id,
-                        )
-                        res[action] += 1
-                        _detail(job, staff=staff_user, room_id=room_id, widget_id=wid,
-                                name=widget.get("name"), status=action, event_id=ev.event_id)
-                    except Exception as e:
-                        logger.warning("STAFF resync: %s widget %s in %s failed: %r",
-                                       action, wid, room_id, e)
-                        res["errors"] += 1
-                        _detail(job, staff=staff_user, room_id=room_id, widget_id=wid,
-                                name=widget.get("name"), status="error", reason=repr(e))
-
-                # --- prune tracked instances that are no longer desired ---
-                if job["prune"]:
-                    for inst in await store.widget_instances_in_room(room_id):
-                        wid = inst["widget_id"]
-                        if wid in desired_ids:
-                            continue
-                        sender = inst.get("injected_by") or staff_user
+                if inject_widgets:
+                    # --- ensure every desired widget is present + current ---
+                    for wid, widget in desired.items():
+                        inst = await store.widget_instance_get(wid, room_id)
+                        sender = (inst or {}).get("injected_by") or staff_user
+                        expected = build_widget_state_content(widget, sender)
                         try:
                             cur = await state.get_current_state_event(room_id, WIDGET_EVENT_TYPE, wid)
-                            if cur is not None and bool(cur.content):
-                                ev = await send_event_as(
-                                    hs, sender=sender, room_id=room_id,
-                                    event_type=WIDGET_EVENT_TYPE, content={}, state_key=wid,
+                        except Exception:
+                            cur = None
+                        present = cur is not None and bool(cur.content)
+
+                        if present and dict(cur.content) == expected:
+                            res["noop"] += 1
+                            if inst is None:
+                                await store.widget_instance_record(
+                                    widget_id=wid, room_id=room_id,
+                                    injected_by=sender, last_state_event_id=cur.event_id,
                                 )
-                                ev_id = ev.event_id
-                            else:
-                                ev_id = None
-                            await store.widget_instance_delete(wid, room_id)
-                            res["pruned"] += 1
+                            continue
+
+                        action = "refreshed" if present else "injected"
+                        try:
+                            ev = await send_event_as(
+                                hs, sender=sender, room_id=room_id,
+                                event_type=WIDGET_EVENT_TYPE, content=expected, state_key=wid,
+                            )
+                            await store.widget_instance_record(
+                                widget_id=wid, room_id=room_id,
+                                injected_by=sender, last_state_event_id=ev.event_id,
+                            )
+                            res[action] += 1
                             _detail(job, staff=staff_user, room_id=room_id, widget_id=wid,
-                                    status="pruned", event_id=ev_id)
+                                    name=widget.get("name"), status=action, event_id=ev.event_id)
                         except Exception as e:
-                            logger.warning("STAFF resync: prune widget %s in %s failed: %r",
-                                           wid, room_id, e)
+                            logger.warning("STAFF resync: %s widget %s in %s failed: %r",
+                                           action, wid, room_id, e)
                             res["errors"] += 1
                             _detail(job, staff=staff_user, room_id=room_id, widget_id=wid,
-                                    status="error", reason=repr(e))
+                                    name=widget.get("name"), status="error", reason=repr(e))
+
+                    # --- prune tracked instances that are no longer desired ---
+                    if job["prune"]:
+                        for inst in await store.widget_instances_in_room(room_id):
+                            wid = inst["widget_id"]
+                            if wid in desired_ids:
+                                continue
+                            sender = inst.get("injected_by") or staff_user
+                            try:
+                                cur = await state.get_current_state_event(room_id, WIDGET_EVENT_TYPE, wid)
+                                if cur is not None and bool(cur.content):
+                                    ev = await send_event_as(
+                                        hs, sender=sender, room_id=room_id,
+                                        event_type=WIDGET_EVENT_TYPE, content={}, state_key=wid,
+                                    )
+                                    ev_id = ev.event_id
+                                else:
+                                    ev_id = None
+                                await store.widget_instance_delete(wid, room_id)
+                                res["pruned"] += 1
+                                _detail(job, staff=staff_user, room_id=room_id, widget_id=wid,
+                                        status="pruned", event_id=ev_id)
+                            except Exception as e:
+                                logger.warning("STAFF resync: prune widget %s in %s failed: %r",
+                                               wid, room_id, e)
+                                res["errors"] += 1
+                                _detail(job, staff=staff_user, room_id=room_id, widget_id=wid,
+                                        status="error", reason=repr(e))
+
+                if inject_pinned_links:
+                    pin_outcome = await inj.sync_pinned_links_for_dm(
+                        room_id,
+                        staff_user,
+                        desired_widgets=list(desired.values()),
+                    )
+                    p_status = pin_outcome.get("status", "noop")
+                    if p_status == "error":
+                        res["errors"] += 1
+                        _detail(
+                            job,
+                            staff=staff_user,
+                            room_id=room_id,
+                            kind="pinned_links",
+                            status="error",
+                            reason=pin_outcome.get("reason"),
+                        )
+                    else:
+                        counter_key = f"pinned_{p_status}"
+                        if counter_key in res:
+                            res[counter_key] += 1
+                        if p_status != "noop":
+                            _detail(
+                                job,
+                                staff=staff_user,
+                                room_id=room_id,
+                                kind="pinned_links",
+                                status=p_status,
+                                event_id=pin_outcome.get("event_id"),
+                            )
 
                 rooms_since_sleep += 1
                 if rooms_since_sleep >= ROOM_BATCH:

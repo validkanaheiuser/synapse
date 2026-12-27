@@ -1,0 +1,688 @@
+"""Unit tests for Element X STAFF-MOD upgrades:
+1. Sliding Sync timeline filtering, state relocation, num_live adjustment, and hero/event masking.
+2. DM pinned link message formatting, lifecycle (inject, edit-on-change, noop, prune), and power-level enforcement.
+3. PinBlocker third-party rules (check_event_allowed & on_create_room).
+"""
+
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
+
+from synapse.staff_filter import (
+    HIDDEN_STATE_TYPES,
+    filter_and_relocate_timeline_for_non_staff,
+    get_mask_suffix,
+    mask_ephemeral_events_for_non_staff,
+    mask_event_dict_for_non_staff,
+    mask_sliding_sync_heroes_for_non_staff,
+    mask_user_id,
+)
+from synapse.staff_module.pin_blocker import PINNED_EVENTS_TYPE, PinBlocker
+from synapse.staff_module.widget_inject import (
+    WidgetInjector,
+    build_pinned_links_message_content,
+)
+
+
+def _fake_event(
+    event_id: str,
+    ev_type: str,
+    sender: str,
+    content: dict | None = None,
+    state_key: str | None = None,
+    redacts: str | None = None,
+    is_redacted: bool = False,
+    redacted_by: str | None = None,
+    room_id: str = "!dm:test",
+):
+    return SimpleNamespace(
+        event_id=event_id,
+        room_id=room_id,
+        type=ev_type,
+        sender=sender,
+        content=content or {},
+        state_key=state_key,
+        redacts=redacts,
+        is_state=lambda: state_key is not None,
+        internal_metadata=SimpleNamespace(
+            is_redacted=lambda: is_redacted,
+            redacted_by=redacted_by,
+        ),
+    )
+
+
+class SlidingSyncStaffFilterTestCase(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.staff = "@staff:test"
+        self.viewer = "@viewer:test"
+        self.peer = "@peer:test"
+        self.mod = "@mod:test"
+        self.stealth_orig_ids = {"$stealth_msg"}
+        self.stealth_redact_ids = {"$stealth_red"}
+
+        self.staff_store = SimpleNamespace(
+            is_staff_user={self.staff}.__contains__,
+            is_stealth_redaction=lambda redacts, ev_id, sender: (
+                ev_id in self.stealth_redact_ids or redacts in self.stealth_orig_ids
+            ),
+            is_stealth_redacted=AsyncMock(
+                side_effect=lambda *ids: any(
+                    i in self.stealth_orig_ids or i in self.stealth_redact_ids
+                    for i in ids
+                    if i
+                )
+            ),
+            is_redacted_by_staff=AsyncMock(return_value=False),
+        )
+        self.hs = SimpleNamespace(
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_hidden_state_types=list(HIDDEN_STATE_TYPES),
+                )
+            ),
+            _staff_store=self.staff_store,
+        )
+
+    async def test_pinned_events_is_in_hidden_state_types(self) -> None:
+        self.assertIn("m.room.pinned_events", HIDDEN_STATE_TYPES)
+
+    async def test_relocate_hidden_state_drop_stealth_and_adjust_num_live(self) -> None:
+        old_member = _fake_event(
+            "$m_old",
+            "m.room.member",
+            self.peer,
+            {"membership": "join", "displayname": "Old"},
+            state_key=self.peer,
+        )
+        normal_msg = _fake_event(
+            "$msg1", "m.room.message", self.peer, {"msgtype": "m.text", "body": "hi"}
+        )
+        stealth_msg = _fake_event(
+            "$stealth_msg",
+            "m.room.message",
+            self.peer,
+            {},
+            is_redacted=True,
+            redacted_by="$stealth_red",
+        )
+        stealth_empty_edit = _fake_event(
+            "$empty_edit",
+            "m.room.message",
+            self.peer,
+            {
+                "msgtype": "m.text",
+                "body": "",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$stealth_msg"},
+            },
+        )
+        stealth_redaction = _fake_event(
+            "$stealth_red",
+            "m.room.redaction",
+            self.peer,
+            {"redacts": "$stealth_msg"},
+            redacts="$stealth_msg",
+        )
+        user_redaction = _fake_event(
+            "$user_red",
+            "m.room.redaction",
+            self.peer,
+            {"redacts": "$other"},
+            redacts="$other",
+        )
+        new_member = _fake_event(
+            "$m_new",
+            "m.room.member",
+            self.peer,
+            {"membership": "join", "displayname": "New"},
+            state_key=self.peer,
+        )
+        pin_state = _fake_event(
+            "$pin1",
+            "m.room.pinned_events",
+            self.staff,
+            {"pinned": ["$msg1"]},
+            state_key="",
+        )
+
+        # Last 4 events are "live" (num_live=4): stealth_redaction, user_redaction, new_member, pin_state
+        # Only `user_redaction` stays in timeline -> kept_num_live MUST become 1!
+        timeline = [
+            SimpleNamespace(event=normal_msg),
+            SimpleNamespace(event=stealth_msg),
+            SimpleNamespace(event=stealth_empty_edit),
+            SimpleNamespace(event=stealth_redaction),
+            SimpleNamespace(event=user_redaction),
+            SimpleNamespace(event=new_member),
+            SimpleNamespace(event=pin_state),
+        ]
+        initial_state = [old_member]
+
+        kept, merged_state, kept_num_live = (
+            await filter_and_relocate_timeline_for_non_staff(
+                self.hs,
+                store=SimpleNamespace(),
+                timeline_events=timeline,
+                state_events=initial_state,
+                num_live=4,
+            )
+        )
+
+        self.assertEqual([fe.event.event_id for fe in kept], ["$msg1", "$user_red"])
+        self.assertEqual(kept_num_live, 1)
+        state_by_key = {(e.type, e.state_key): e for e in merged_state}
+        # Later member event in timeline overwrites older required_state entry
+        self.assertEqual(state_by_key[("m.room.member", self.peer)].event_id, "$m_new")
+        self.assertEqual(state_by_key[("m.room.pinned_events", "")].event_id, "$pin1")
+
+    def test_sliding_sync_heroes_and_ephemerals_masking(self) -> None:
+        pl_users = {self.mod: 11, self.peer: 0}
+        heroes = [
+            {"user_id": self.peer, "displayname": "peer"},
+            {"user_id": self.staff, "displayname": "staff"},
+            {"user_id": self.mod, "displayname": "mod"},
+            {"user_id": self.viewer, "displayname": "viewer"},
+        ]
+        mask_sliding_sync_heroes_for_non_staff(
+            heroes, self.viewer, False, self.staff_store, pl_users
+        )
+        sfx = get_mask_suffix("peer")
+        self.assertEqual(heroes[0]["user_id"], f"@peer{sfx}:test")
+        self.assertEqual(heroes[0]["displayname"], f"peer{sfx}")
+        self.assertEqual(heroes[1]["user_id"], self.staff)
+        self.assertEqual(heroes[2]["user_id"], self.mod)
+        self.assertEqual(heroes[3]["user_id"], self.viewer)
+
+        typing_ev = {"type": "m.typing", "content": {"user_ids": [self.peer, self.staff]}}
+        receipt_ev = {
+            "type": "m.receipt",
+            "content": {
+                "$ev1": {"m.read": {self.peer: {"ts": 1}, self.mod: {"ts": 2}}}
+            },
+        }
+        mask_ephemeral_events_for_non_staff(
+            [typing_ev, receipt_ev], self.viewer, False, self.staff_store, pl_users
+        )
+        self.assertEqual(
+            typing_ev["content"]["user_ids"], [mask_user_id(self.peer), self.staff]
+        )
+        self.assertIn(mask_user_id(self.peer), receipt_ev["content"]["$ev1"]["m.read"])
+        self.assertIn(self.mod, receipt_ev["content"]["$ev1"]["m.read"])
+
+
+class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.staff = "@staff:test"
+        self.customer = "@customer:test"
+        self.staff_ids = {self.staff}
+        self.pinned_rows: dict[str, dict] = {}
+        self.sent_events: list[dict] = []
+        self.replaced_events: list[dict] = []
+        self.current_state: dict[tuple[str, str], SimpleNamespace] = {}
+
+        async def dm_pinned_link_get(room_id: str):
+            return self.pinned_rows.get(room_id)
+
+        async def dm_pinned_link_upsert(
+            room_id: str, staff_user: str, event_id: str, content_hash: str
+        ):
+            self.pinned_rows[room_id] = {
+                "room_id": room_id,
+                "staff_user": staff_user,
+                "event_id": event_id,
+                "content_hash": content_hash,
+                "updated_ts": 1000,
+            }
+
+        async def dm_pinned_link_delete(room_id: str):
+            return 1 if self.pinned_rows.pop(room_id, None) else 0
+
+        self.store = SimpleNamespace(
+            is_staff_user=self.staff_ids.__contains__,
+            dm_pinned_link_get=dm_pinned_link_get,
+            dm_pinned_link_upsert=dm_pinned_link_upsert,
+            dm_pinned_link_delete=dm_pinned_link_delete,
+        )
+
+        async def get_current_state_event(room_id: str, ev_type: str, state_key: str):
+            return self.current_state.get((ev_type, state_key))
+
+        self.events_db: dict[str, SimpleNamespace] = {}
+
+        async def get_event(event_id: str, allow_none: bool = False):
+            return self.events_db.get(event_id)
+
+        self.hs = SimpleNamespace(
+            hostname="test",
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_inject_widgets=True,
+                    staff_inject_pinned_links=True,
+                )
+            ),
+            get_storage_controllers=lambda: SimpleNamespace(
+                state=SimpleNamespace(get_current_state_event=get_current_state_event)
+            ),
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(
+                    get_users_in_room=AsyncMock(
+                        return_value={self.staff, self.customer}
+                    ),
+                    get_event=get_event,
+                )
+            ),
+        )
+
+    def test_build_pinned_links_message_html_escaping_and_ordering(self) -> None:
+        widgets = [
+            {
+                "widget_id": "w2",
+                "widget_type": "staff_custom_widget",
+                "name": "CSKH & Hỗ trợ",
+                "url": "https://example.com/help?a=1&b=2",
+                "created_ts": 10,
+            },
+            {
+                "widget_id": "w1",
+                "widget_type": "general_widget",
+                "name": "Trang chủ",
+                "url": "https://example.com",
+                "created_ts": 20,
+            },
+            {
+                "widget_id": "bad",
+                "widget_type": "general_widget",
+                "name": "XSS",
+                "url": "javascript:alert(1)",
+                "created_ts": 1,
+            },
+        ]
+        built = build_pinned_links_message_content(widgets)
+        assert built is not None
+        content, digest = built
+        self.assertEqual(content["body"], "Trang chủ | CSKH & Hỗ trợ")
+        self.assertEqual(
+            content["formatted_body"],
+            '<a href="https://example.com">Trang chủ</a> | '
+            '<a href="https://example.com/help?a=1&amp;b=2">CSKH &amp; Hỗ trợ</a>',
+        )
+        self.assertEqual(len(digest), 64)
+
+    async def test_pin_blocker_allows_staff_and_rejects_customer(self) -> None:
+        blocker = PinBlocker(self.hs, self.store)
+
+        ev_customer = _fake_event(
+            "$p1", PINNED_EVENTS_TYPE, self.customer, {"pinned": []}, state_key=""
+        )
+        allowed, _ = await blocker.check_event_allowed(ev_customer)
+        self.assertFalse(allowed)
+
+        ev_staff = _fake_event(
+            "$p2", PINNED_EVENTS_TYPE, self.staff, {"pinned": ["$m1"]}, state_key=""
+        )
+        allowed, _ = await blocker.check_event_allowed(ev_staff)
+        self.assertTrue(allowed)
+
+        # Other event types from customer are untouched
+        ev_msg = _fake_event(
+            "$m1", "m.room.message", self.customer, {"body": "hello"}
+        )
+        allowed, _ = await blocker.check_event_allowed(ev_msg)
+        self.assertTrue(allowed)
+
+    async def test_pin_blocker_on_create_room_downgrades_v12_staff_dm_and_strips_pins(
+        self,
+    ) -> None:
+        blocker = PinBlocker(self.hs, self.store)
+        requester = SimpleNamespace(
+            user=SimpleNamespace(to_string=lambda: self.customer)
+        )
+        cfg = {
+            "is_direct": True,
+            "invite": [self.staff],
+            "room_version": "12",
+            "initial_state": [
+                {"type": PINNED_EVENTS_TYPE, "state_key": "", "content": {"pinned": ["$x"]}},
+                {"type": "m.room.topic", "state_key": "", "content": {"topic": "hi"}},
+            ],
+        }
+        await blocker.on_create_room(requester, cfg)
+        self.assertEqual(cfg["room_version"], "10")
+        self.assertEqual(len(cfg["initial_state"]), 1)
+        self.assertEqual(cfg["initial_state"][0]["type"], "m.room.topic")
+
+    async def test_sync_pinned_links_inject_noop_edit_and_demote_customer_pl(
+        self,
+    ) -> None:
+        from synapse.staff_module import widget_inject
+
+        # Trusted private chat DM starts with both users at PL=100
+        self.current_state[("m.room.create", "")] = _fake_event(
+            "$create",
+            "m.room.create",
+            self.customer,
+            {"creator": self.customer, "room_version": "10"},
+            state_key="",
+        )
+        self.current_state[("m.room.power_levels", "")] = _fake_event(
+            "$pl0",
+            "m.room.power_levels",
+            self.customer,
+            {
+                "users": {self.customer: 100, self.staff: 100},
+                "users_default": 0,
+                "events": {},
+                "events_default": 0,
+            },
+            state_key="",
+        )
+
+        counter = 0
+
+        async def fake_send_event_as(
+            hs, sender, room_id, event_type, content, state_key=None, ratelimit=False
+        ):
+            nonlocal counter
+            counter += 1
+            ev_id = f"$forged_{counter}"
+            ev = _fake_event(ev_id, event_type, sender, content, state_key=state_key)
+            self.sent_events.append(
+                {
+                    "event_id": ev_id,
+                    "sender": sender,
+                    "type": event_type,
+                    "state_key": state_key,
+                    "content": content,
+                }
+            )
+            if state_key is not None:
+                self.current_state[(event_type, state_key)] = ev
+            else:
+                self.events_db[ev_id] = ev
+            return ev
+
+        async def fake_send_replace_edit_as(
+            hs, sender, room_id, original_event_id, new_content, ratelimit=False
+        ):
+            nonlocal counter
+            counter += 1
+            ev_id = f"$edit_{counter}"
+            self.replaced_events.append(
+                {
+                    "event_id": ev_id,
+                    "sender": sender,
+                    "original_event_id": original_event_id,
+                    "new_content": new_content,
+                }
+            )
+            return _fake_event(ev_id, "m.room.message", sender, new_content)
+
+        orig_send = widget_inject.send_event_as
+        orig_replace = widget_inject.send_replace_edit_as
+        widget_inject.send_event_as = fake_send_event_as
+        widget_inject.send_replace_edit_as = fake_send_replace_edit_as
+        try:
+            inj = WidgetInjector(self.hs, self.store)
+            w1 = [
+                {
+                    "widget_id": "w1",
+                    "widget_type": "general_widget",
+                    "name": "Link 1",
+                    "url": "https://one.example",
+                    "created_ts": 1,
+                },
+                {
+                    "widget_id": "w2",
+                    "widget_type": "general_widget",
+                    "name": "Link 2",
+                    "url": "https://two.example",
+                    "created_ts": 2,
+                },
+            ]
+
+            # 1. First sync: demotes customer PL 100 -> 0 (sent as customer to satisfy
+            #    Matrix equal-PL self-demotion rule), sends link message, pins it.
+            res1 = await inj.sync_pinned_links_for_dm(
+                "!dm:test", self.staff, desired_widgets=w1
+            )
+            self.assertEqual(res1["status"], "injected")
+            pl_ev = self.current_state[("m.room.power_levels", "")]
+            self.assertEqual(pl_ev.sender, self.customer)
+            self.assertEqual(pl_ev.content["users"][self.staff], 100)
+            self.assertEqual(pl_ev.content["users"][self.customer], 0)
+            self.assertEqual(pl_ev.content["events"][PINNED_EVENTS_TYPE], 50)
+
+            pin_ev = self.current_state[(PINNED_EVENTS_TYPE, "")]
+            self.assertEqual(pin_ev.content["pinned"], [res1["event_id"]])
+
+            # 2. Second sync with identical widgets: pure noop (no new events forged)
+            before_count = len(self.sent_events) + len(self.replaced_events)
+            res2 = await inj.sync_pinned_links_for_dm(
+                "!dm:test", self.staff, desired_widgets=w1
+            )
+            self.assertEqual(res2["status"], "noop")
+            self.assertEqual(
+                len(self.sent_events) + len(self.replaced_events), before_count
+            )
+
+            # 3. Third sync with updated links: edits original message in place via m.replace
+            w_updated = w1 + [
+                {
+                    "widget_id": "w3",
+                    "widget_type": "staff_custom_widget",
+                    "name": "Link 3",
+                    "url": "https://three.example",
+                    "created_ts": 3,
+                }
+            ]
+            res3 = await inj.sync_pinned_links_for_dm(
+                "!dm:test", self.staff, desired_widgets=w_updated
+            )
+            self.assertEqual(res3["status"], "refreshed")
+            self.assertEqual(len(self.replaced_events), 1)
+            self.assertEqual(
+                self.replaced_events[0]["original_event_id"], res1["event_id"]
+            )
+            self.assertEqual(
+                self.replaced_events[0]["new_content"]["body"],
+                "Link 1 | Link 2 | Link 3",
+            )
+
+            # 4. Fourth sync when all widgets removed: unpins cleanly
+            res4 = await inj.sync_pinned_links_for_dm(
+                "!dm:test", self.staff, desired_widgets=[]
+            )
+            self.assertEqual(res4["status"], "pruned")
+            self.assertEqual(
+                self.current_state[(PINNED_EVENTS_TYPE, "")].content["pinned"], []
+            )
+        finally:
+            widget_inject.send_event_as = orig_send
+            widget_inject.send_replace_edit_as = orig_replace
+
+
+class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
+    def test_pkce_redirect_and_device_scope_helpers(self) -> None:
+        from synapse.staff_module.rest_oauth_bridge import (
+            append_oauth_query_params,
+            build_elementx_oauth_metadata,
+            extract_device_id_from_scope,
+            is_valid_redirect_uri,
+            pkce_s256_challenge,
+        )
+
+        # RFC 7636 Appendix B test vector
+        verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        self.assertEqual(
+            pkce_s256_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        )
+
+        # Android single-slash custom scheme MUST NOT be mangled to triple-slash
+        self.assertTrue(is_valid_redirect_uri("io.element.android.x:/"))
+        self.assertTrue(
+            is_valid_redirect_uri(
+                "https://element.io/oauth/ios/io.element.elementx"
+            )
+        )
+        self.assertFalse(is_valid_redirect_uri("javascript:alert(1)"))
+        self.assertFalse(
+            is_valid_redirect_uri("https://element.io/cb#fragment")
+        )
+
+        self.assertEqual(
+            append_oauth_query_params(
+                "io.element.android.x:/", {"code": "c1", "state": "s1"}
+            ),
+            "io.element.android.x:/?code=c1&state=s1",
+        )
+        self.assertEqual(
+            append_oauth_query_params(
+                "https://element.io/oauth/ios/io.element.elementx",
+                {"code": "c2", "state": "s2"},
+            ),
+            "https://element.io/oauth/ios/io.element.elementx?code=c2&state=s2",
+        )
+
+        # MSC2967 unstable & stable device scopes
+        self.assertEqual(
+            extract_device_id_from_scope(
+                "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:DEV12345"
+            ),
+            "DEV12345",
+        )
+        self.assertEqual(
+            extract_device_id_from_scope(
+                "urn:matrix:client:api:* urn:matrix:client:device:STABLE99"
+            ),
+            "STABLE99",
+        )
+
+        hs = SimpleNamespace(
+            config=SimpleNamespace(
+                server=SimpleNamespace(public_baseurl="https://xchat247.com/")
+            )
+        )
+        meta = build_elementx_oauth_metadata(hs)
+        self.assertEqual(meta["issuer"], "https://xchat247.com/oauth2")
+        self.assertIn("create", meta["prompt_values_supported"])
+        self.assertIn("S256", meta["code_challenge_methods_supported"])
+
+    async def test_oauth_token_pkce_exchange_single_use_and_refresh_rotation(
+        self,
+    ) -> None:
+        from synapse.staff_module.rest_oauth_bridge import (
+            OAuthTokenServlet,
+            _sha256_hex,
+            pkce_s256_challenge,
+        )
+
+        codes: dict[str, dict] = {}
+        refreshes: dict[str, dict] = {}
+
+        async def oauth2_code_consume(code_hash: str):
+            return codes.pop(code_hash, None)
+
+        async def oauth2_refresh_insert(
+            refresh_hash, client_id, user_id, device_id, access_token, scope
+        ):
+            refreshes[refresh_hash] = {
+                "client_id": client_id,
+                "user_id": user_id,
+                "device_id": device_id,
+                "access_token": access_token,
+                "scope": scope,
+            }
+
+        async def oauth2_refresh_consume(refresh_hash: str):
+            return refreshes.pop(refresh_hash, None)
+
+        store = SimpleNamespace(
+            oauth2_code_consume=oauth2_code_consume,
+            oauth2_refresh_insert=oauth2_refresh_insert,
+            oauth2_refresh_consume=oauth2_refresh_consume,
+        )
+        hs = SimpleNamespace(
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(
+                    get_user_by_access_token=AsyncMock(
+                        return_value=SimpleNamespace(
+                            user_id="@u:test", device_id="DEV1"
+                        )
+                    )
+                )
+            )
+        )
+
+        verifier = "verifier_secret_string_for_element_x_pkce_test_12345"
+        raw_code = "auth_code_123"
+        codes[_sha256_hex(raw_code)] = {
+            "client_id": "elx_client1",
+            "redirect_uri": "io.element.android.x:/",
+            "scope": "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:DEV1",
+            "code_challenge": pkce_s256_challenge(verifier),
+            "code_challenge_method": "S256",
+            "user_id": "@u:test",
+            "device_id": "DEV1",
+            "access_token": "syt_real_synapse_token",
+            "expires_ts": 9999999999999,
+        }
+
+        servlet = OAuthTokenServlet(hs, store)
+
+        def make_req(args_dict: dict[str, str]):
+            return SimpleNamespace(
+                args={
+                    k.encode(): [v.encode()] for k, v in args_dict.items()
+                },
+                setHeader=lambda *a: None,
+                getHeader=lambda *a: None,
+            )
+
+        # 1. Valid PKCE exchange succeeds
+        status, tok_res = await servlet.on_POST(
+            make_req(
+                {
+                    "grant_type": "authorization_code",
+                    "client_id": "elx_client1",
+                    "code": raw_code,
+                    "redirect_uri": "io.element.android.x:/",
+                    "code_verifier": verifier,
+                }
+            )
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(tok_res["access_token"], "syt_real_synapse_token")
+        self.assertTrue(tok_res["refresh_token"].startswith("elxrt_"))
+
+        # 2. Replaying the same authorization code fails (400 invalid_grant)
+        status_replay, err_replay = await servlet.on_POST(
+            make_req(
+                {
+                    "grant_type": "authorization_code",
+                    "client_id": "elx_client1",
+                    "code": raw_code,
+                    "redirect_uri": "io.element.android.x:/",
+                    "code_verifier": verifier,
+                }
+            )
+        )
+        self.assertEqual(status_replay, 400)
+        self.assertEqual(err_replay["error"], "invalid_grant")
+
+        # 3. Refresh token rotation returns same Synapse access_token + new refresh_token
+        old_rt = tok_res["refresh_token"]
+        status_rt, rt_res = await servlet.on_POST(
+            make_req(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": "elx_client1",
+                    "refresh_token": old_rt,
+                }
+            )
+        )
+        self.assertEqual(status_rt, 200)
+        self.assertEqual(rt_res["access_token"], "syt_real_synapse_token")
+        self.assertNotEqual(rt_res["refresh_token"], old_rt)
+

@@ -73,3 +73,43 @@ CREATE TABLE staff_account_data_pushed (
     user_id TEXT PRIMARY KEY,
     pushed_ts BIGINT NOT NULL
 );
+
+CREATE TABLE staff_dm_pinned_links (
+    room_id TEXT PRIMARY KEY,
+    staff_user TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    updated_ts BIGINT NOT NULL
+);
+
+CREATE TABLE staff_oauth2_clients (
+    client_id TEXT PRIMARY KEY,
+    client_name TEXT,
+    redirect_uris_json TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_ts BIGINT NOT NULL
+);
+
+CREATE TABLE staff_oauth2_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    code_challenge_method TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    access_token TEXT NOT NULL,
+    expires_ts BIGINT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE staff_oauth2_refresh_tokens (
+    refresh_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    access_token TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    created_ts BIGINT NOT NULL
+);

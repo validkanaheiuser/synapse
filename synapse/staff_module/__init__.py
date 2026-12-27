@@ -223,6 +223,17 @@ class StaffModule:
         # request and 404. HAProxy routes /api/* to be_main (this process).
         self._api.register_web_resource("/api", self._json_resource)
 
+        # Built-in MSC2965 / OAuth 2.0 Sign-Up & Sign-In bridge for Element X.
+        # Mounted at /oauth2 (HAProxy routes /oauth2/* to be_main) so Element X
+        # users can tap "Create account" or "Sign in" with Classic-style
+        # username + password (+ reCAPTCHA v2) without standalone MAS.
+        if getattr(config, "staff_elementx_oauth_bridge", True):
+            from .rest_oauth_bridge import register_oauth_servlets
+
+            self._oauth_resource = JsonResource(self._hs)
+            register_oauth_servlets(self._hs, self._store, self._oauth_resource)
+            self._api.register_web_resource("/oauth2", self._oauth_resource)
+
         # Wire up event hooks (F16 widget DM detection + Auto-reply).
         from .widget_inject import WidgetInjector
         from .auto_reply import AutoReplyManager
@@ -246,8 +257,10 @@ class StaffModule:
         # the third-party-rules layer so encryption can never land in any
         # room kind (DM, group DM, public, private).
         from .force_no_encryption import EncryptionBlocker
+        from .pin_blocker import PinBlocker
 
         self._encryption_blocker = EncryptionBlocker()
+        self._pin_blocker = PinBlocker(self._hs, self._store)
 
         async def _combined_on_new_event(event: Any, state: Any = None) -> None:
             # on_new_event fires on EVERY worker that processes the replicated
@@ -263,13 +276,38 @@ class StaffModule:
             await self._widget_injector.on_new_event(event, state)
             await self._auto_reply_manager.on_new_event(event, state)
 
+        async def _combined_check_event_allowed(
+            event: Any, state: Any = None
+        ) -> tuple[bool, dict | None]:
+            allowed, replacement = await self._encryption_blocker.check_event_allowed(
+                event, state
+            )
+            if not allowed:
+                return False, None
+            allowed_pin, replacement_pin = await self._pin_blocker.check_event_allowed(
+                event, state
+            )
+            if not allowed_pin:
+                return False, None
+            return True, replacement_pin if replacement_pin is not None else replacement
+
+        async def _combined_on_create_room(
+            requester: Any, config: dict, is_requester_admin: bool = False
+        ) -> None:
+            await self._encryption_blocker.on_create_room(
+                requester, config, is_requester_admin=is_requester_admin
+            )
+            await self._pin_blocker.on_create_room(
+                requester, config, is_requester_admin=is_requester_admin
+            )
+
         # Register callbacks in a single call.  The module API merges
         # multiple registrations, but combining them keeps the wire-up
         # site contiguous and the ordering deterministic.
         self._api.register_third_party_rules_callbacks(
             on_new_event=_combined_on_new_event,
-            check_event_allowed=self._encryption_blocker.check_event_allowed,
-            on_create_room=self._encryption_blocker.on_create_room,
+            check_event_allowed=_combined_check_event_allowed,
+            on_create_room=_combined_on_create_room,
         )
 
         # Wire up the scheduler action (F12).

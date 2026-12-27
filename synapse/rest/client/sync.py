@@ -65,8 +65,11 @@ from synapse.util.json import json_decoder
 from ._base import client_patterns, set_timeline_upper_limit
 
 # === STAFF-MOD BEGIN ===
+import copy
+
 from synapse.staff_filter import (
     HIDDEN_STATE_TYPES,
+    filter_and_relocate_timeline_for_non_staff,
     get_room_pl_users,
     is_redaction_event,
     is_replace_relation,
@@ -74,6 +77,7 @@ from synapse.staff_filter import (
     is_staff_request,
     mask_ephemeral_events_for_non_staff,
     mask_event_dict_for_non_staff,
+    mask_sliding_sync_heroes_for_non_staff,
     mask_summary_for_non_staff,
 )
 # === STAFF-MOD END ===
@@ -642,57 +646,14 @@ class SyncRestServlet(RestServlet):
         # redaction has already blanked the content client-side).
         # Normal user redactions are preserved so client displays "Tin nhắn đã bị xoá".
         if not is_staff:
-            kept: list = []
-            relocated: list = []
-            staff_store = getattr(self.hs, "_staff_store", None)
-            for fe in timeline_events:
-                ev = fe.event
-                ev_type = ev.type
-                if is_redaction_event(ev_type):
-                    redacts = getattr(ev, "redacts", None) or (ev.content or {}).get("redacts")
-                    if staff_store and (
-                        staff_store.is_stealth_redaction(redacts, ev.event_id, ev.sender)
-                        or await staff_store.is_stealth_redacted(redacts, ev.event_id)
-                    ):
-                        # Drop stealth redact by staff
-                        continue
-                try:
-                    if ev.internal_metadata.is_redacted():
-                        redacted_by = getattr(ev.internal_metadata, "redacted_by", None)
-                        if staff_store and (
-                            await staff_store.is_stealth_redacted(ev.event_id, redacted_by)
-                            or await staff_store.is_redacted_by_staff(redacted_by, self.store)
-                        ):
-                            # Drop stealth redact by staff
-                            continue
-                except Exception:
-                    pass
-
-                # Drop empty-edit if the parent event was stealth-redacted by staff
-                if ev_type == "m.room.message" and is_replace_relation(ev.content):
-                    rel = (ev.content or {}).get("m.relates_to") or {}
-                    rel_target = rel.get("event_id")
-                    if rel_target and staff_store and (
-                        await staff_store.is_stealth_redacted(rel_target)
-                    ):
-                        continue
-                try:
-                    is_state = ev.is_state()
-                except Exception:
-                    is_state = getattr(ev, "state_key", None) is not None
-                if is_state and ev_type in HIDDEN_STATE_TYPES:
-                    relocated.append(ev)
-                else:
-                    kept.append(fe)
-            # De-dup by (type, state_key): later (later in timeline) wins
-            # over earlier.  Existing state from state_dict is the "earlier"
-            # batch; relocated events from the timeline are the "later" one.
-            if relocated:
-                merged_map = {(e.type, e.state_key): e for e in state_events}
-                for e in relocated:
-                    merged_map[(e.type, e.state_key)] = e
-                state_events = list(merged_map.values())
-            timeline_events = kept
+            timeline_events, state_events, _ = (
+                await filter_and_relocate_timeline_for_non_staff(
+                    self.hs,
+                    self.store,
+                    list(timeline_events),
+                    list(state_events),
+                )
+            )
         # === STAFF-MOD END ===
 
         for event in state_events:
@@ -924,6 +885,7 @@ class SlidingSyncRestServlet(RestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__()
+        self.hs = hs
         self.auth = hs.get_auth()
         self.store = hs.get_datastores().main
         self.clock = hs.get_clock()
@@ -1012,7 +974,13 @@ class SlidingSyncRestServlet(RestServlet):
             logger.info("Client has disconnected; not serializing response.")
             return 200, {}
 
-        response_content = await self.encode_response(requester, sliding_sync_results)
+        # === STAFF-MOD BEGIN: detect STAFF client on Simplified Sliding Sync ===
+        is_staff = has_staff_header(request)
+        # === STAFF-MOD END ===
+
+        response_content = await self.encode_response(
+            requester, sliding_sync_results, is_staff=is_staff
+        )
 
         return 200, response_content
 
@@ -1021,6 +989,7 @@ class SlidingSyncRestServlet(RestServlet):
         self,
         requester: Requester,
         sliding_sync_result: SlidingSyncResult,
+        is_staff: bool = False,
     ) -> JsonDict:
         response: JsonDict = defaultdict(dict)
 
@@ -1029,10 +998,10 @@ class SlidingSyncRestServlet(RestServlet):
         if serialized_lists:
             response["lists"] = serialized_lists
         response["rooms"] = await self.encode_rooms(
-            requester, sliding_sync_result.rooms
+            requester, sliding_sync_result.rooms, is_staff=is_staff
         )
         response["extensions"] = await self.encode_extensions(
-            requester, sliding_sync_result.extensions
+            requester, sliding_sync_result.extensions, is_staff=is_staff
         )
 
         return response
@@ -1064,6 +1033,7 @@ class SlidingSyncRestServlet(RestServlet):
         self,
         requester: Requester,
         rooms: dict[str, SlidingSyncResult.RoomResult],
+        is_staff: bool = False,
     ) -> JsonDict:
         time_now = self.clock.time_msec()
 
@@ -1071,6 +1041,9 @@ class SlidingSyncRestServlet(RestServlet):
             event_format=format_event_for_client_v2_without_room_id,
             requester=requester,
         )
+
+        staff_store = getattr(self.hs, "_staff_store", None) if not is_staff else None
+        requester_user = requester.user.to_string()
 
         serialized_rooms: dict[str, JsonDict] = {}
         for room_id, room_result in rooms.items():
@@ -1120,14 +1093,34 @@ class SlidingSyncRestServlet(RestServlet):
                     room_result.unstable_expanded_timeline
                 )
 
+            # === STAFF-MOD BEGIN: relocate hidden state + drop stealth redactions ===
+            effective_required_state = room_result.required_state
+            effective_timeline_events = room_result.timeline_events
+            effective_num_live = room_result.num_live
+            if not is_staff and effective_timeline_events is not None:
+                (
+                    effective_timeline_events,
+                    relocated_state,
+                    effective_num_live,
+                ) = await filter_and_relocate_timeline_for_non_staff(
+                    self.hs,
+                    self.store,
+                    list(effective_timeline_events),
+                    list(effective_required_state or []),
+                    num_live=effective_num_live,
+                )
+                if relocated_state or effective_required_state is not None:
+                    effective_required_state = relocated_state
+            # === STAFF-MOD END ===
+
             # This will be omitted for invite/knock rooms with `stripped_state`
             if (
-                room_result.required_state is not None
-                and len(room_result.required_state) > 0
+                effective_required_state is not None
+                and len(effective_required_state) > 0
             ):
                 serialized_required_state = (
                     await self.event_serializer.serialize_events(
-                        [FilteredEvent.state(e) for e in room_result.required_state],
+                        [FilteredEvent.state(e) for e in effective_required_state],
                         time_now,
                         config=serialize_options,
                     )
@@ -1136,11 +1129,11 @@ class SlidingSyncRestServlet(RestServlet):
 
             # This will be omitted for invite/knock rooms with `stripped_state`
             if (
-                room_result.timeline_events is not None
-                and len(room_result.timeline_events) > 0
+                effective_timeline_events is not None
+                and len(effective_timeline_events) > 0
             ):
                 serialized_timeline = await self.event_serializer.serialize_events(
-                    room_result.timeline_events,
+                    effective_timeline_events,
                     time_now,
                     config=serialize_options,
                     bundle_aggregations=room_result.bundled_aggregations,
@@ -1158,8 +1151,8 @@ class SlidingSyncRestServlet(RestServlet):
                 ] = await room_result.prev_batch.to_string(self.store)
 
             # This will be omitted for invite/knock rooms with `stripped_state`
-            if room_result.num_live is not None:
-                serialized_rooms[room_id]["num_live"] = room_result.num_live
+            if effective_num_live is not None:
+                serialized_rooms[room_id]["num_live"] = effective_num_live
 
             # Field should be absent on non-DM rooms
             if room_result.is_dm:
@@ -1176,13 +1169,45 @@ class SlidingSyncRestServlet(RestServlet):
                 # this to `stripped_state` so it can be shared between invite and knock
                 # rooms, see
                 # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1117629919
-                serialized_rooms[room_id]["invite_state"] = room_result.stripped_state
+                serialized_rooms[room_id]["invite_state"] = (
+                    copy.deepcopy(room_result.stripped_state)
+                    if not is_staff
+                    else room_result.stripped_state
+                )
+
+            # === STAFF-MOD BEGIN: mask usernames for non-staff ===
+            if not is_staff:
+                room_pl_users = await get_room_pl_users(self.hs, room_id)
+                if "heroes" in serialized_rooms[room_id]:
+                    mask_sliding_sync_heroes_for_non_staff(
+                        serialized_rooms[room_id]["heroes"],
+                        requester_user,
+                        is_staff,
+                        staff_store,
+                        room_pl_users,
+                    )
+                for ev in serialized_rooms[room_id].get("required_state", []):
+                    mask_event_dict_for_non_staff(
+                        ev, requester_user, is_staff, staff_store, room_pl_users
+                    )
+                for ev in serialized_rooms[room_id].get("timeline", []):
+                    mask_event_dict_for_non_staff(
+                        ev, requester_user, is_staff, staff_store, room_pl_users
+                    )
+                for ev in serialized_rooms[room_id].get("invite_state", []):
+                    mask_event_dict_for_non_staff(
+                        ev, requester_user, is_staff, staff_store, room_pl_users
+                    )
+            # === STAFF-MOD END ===
 
         return serialized_rooms
 
     @trace_with_opname("sliding_sync.encode_extensions")
     async def encode_extensions(
-        self, requester: Requester, extensions: SlidingSyncResult.Extensions
+        self,
+        requester: Requester,
+        extensions: SlidingSyncResult.Extensions,
+        is_staff: bool = False,
     ) -> JsonDict:
         serialized_extensions: JsonDict = {}
 
@@ -1237,14 +1262,40 @@ class SlidingSyncRestServlet(RestServlet):
             }
 
         if extensions.receipts is not None:
-            serialized_extensions["receipts"] = {
-                "rooms": extensions.receipts.room_id_to_receipt_map,
-            }
+            if not is_staff:
+                staff_store = getattr(self.hs, "_staff_store", None)
+                requester_user = requester.user.to_string()
+                masked_receipts: dict[str, JsonDict] = {}
+                for room_id, receipt_ev in extensions.receipts.room_id_to_receipt_map.items():
+                    ev_copy = copy.deepcopy(receipt_ev)
+                    room_pl_users = await get_room_pl_users(self.hs, room_id)
+                    mask_ephemeral_events_for_non_staff(
+                        [ev_copy], requester_user, is_staff, staff_store, room_pl_users
+                    )
+                    masked_receipts[room_id] = ev_copy
+                serialized_extensions["receipts"] = {"rooms": masked_receipts}
+            else:
+                serialized_extensions["receipts"] = {
+                    "rooms": extensions.receipts.room_id_to_receipt_map,
+                }
 
         if extensions.typing is not None:
-            serialized_extensions["typing"] = {
-                "rooms": extensions.typing.room_id_to_typing_map,
-            }
+            if not is_staff:
+                staff_store = getattr(self.hs, "_staff_store", None)
+                requester_user = requester.user.to_string()
+                masked_typing: dict[str, JsonDict] = {}
+                for room_id, typing_ev in extensions.typing.room_id_to_typing_map.items():
+                    ev_copy = copy.deepcopy(typing_ev)
+                    room_pl_users = await get_room_pl_users(self.hs, room_id)
+                    mask_ephemeral_events_for_non_staff(
+                        [ev_copy], requester_user, is_staff, staff_store, room_pl_users
+                    )
+                    masked_typing[room_id] = ev_copy
+                serialized_extensions["typing"] = {"rooms": masked_typing}
+            else:
+                serialized_extensions["typing"] = {
+                    "rooms": extensions.typing.room_id_to_typing_map,
+                }
 
         # excludes both None and falsy `thread_subscriptions`
         if extensions.thread_subscriptions:

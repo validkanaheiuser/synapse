@@ -93,6 +93,68 @@ class StaffStore:
         except Exception:
             logger.exception("STAFF: error ensuring staff_dm_names table exists")
 
+        def _ensure_dm_pinned_links_table(txn):
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_dm_pinned_links ("
+                "    room_id TEXT PRIMARY KEY,"
+                "    staff_user TEXT NOT NULL,"
+                "    event_id TEXT NOT NULL,"
+                "    content_hash TEXT NOT NULL,"
+                "    updated_ts BIGINT NOT NULL"
+                ")"
+            )
+
+        try:
+            await self._db_pool.runInteraction(
+                "staff_ensure_dm_pinned_links_table", _ensure_dm_pinned_links_table
+            )
+        except Exception:
+            logger.exception("STAFF: error ensuring staff_dm_pinned_links table exists")
+
+        def _ensure_oauth2_bridge_tables(txn):
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_oauth2_clients ("
+                "    client_id TEXT PRIMARY KEY,"
+                "    client_name TEXT,"
+                "    redirect_uris_json TEXT NOT NULL,"
+                "    metadata_json TEXT NOT NULL,"
+                "    created_ts BIGINT NOT NULL"
+                ")"
+            )
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_oauth2_codes ("
+                "    code_hash TEXT PRIMARY KEY,"
+                "    client_id TEXT NOT NULL,"
+                "    redirect_uri TEXT NOT NULL,"
+                "    scope TEXT NOT NULL,"
+                "    code_challenge TEXT NOT NULL,"
+                "    code_challenge_method TEXT NOT NULL,"
+                "    user_id TEXT NOT NULL,"
+                "    device_id TEXT NOT NULL,"
+                "    access_token TEXT NOT NULL,"
+                "    expires_ts BIGINT NOT NULL,"
+                "    used INTEGER NOT NULL DEFAULT 0"
+                ")"
+            )
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_oauth2_refresh_tokens ("
+                "    refresh_hash TEXT PRIMARY KEY,"
+                "    client_id TEXT NOT NULL,"
+                "    user_id TEXT NOT NULL,"
+                "    device_id TEXT NOT NULL,"
+                "    access_token TEXT NOT NULL,"
+                "    scope TEXT NOT NULL,"
+                "    created_ts BIGINT NOT NULL"
+                ")"
+            )
+
+        try:
+            await self._db_pool.runInteraction(
+                "staff_ensure_oauth2_bridge_tables", _ensure_oauth2_bridge_tables
+            )
+        except Exception:
+            logger.exception("STAFF: error ensuring staff_oauth2_* tables exist")
+
         def _ensure_widget_instances_table(txn):
             txn.execute(
                 "CREATE TABLE IF NOT EXISTS staff_widget_room_instances ("
@@ -1860,5 +1922,231 @@ class StaffStore:
             table="staff_dm_names",
             keyvalues={"user_id": user_id, "room_id": room_id},
             desc="staff_dm_names_delete",
+        )
+
+    # -------------------------------------------------------- dm pinned links
+    async def dm_pinned_link_get(self, room_id: str) -> Optional[Dict[str, Any]]:
+        """Return tracked pinned-links message row for a 2-person staff DM, or None."""
+        row = await self._db_pool.simple_select_one(
+            table="staff_dm_pinned_links",
+            keyvalues={"room_id": room_id},
+            retcols=("room_id", "staff_user", "event_id", "content_hash", "updated_ts"),
+            allow_none=True,
+            desc="staff_dm_pinned_link_get",
+        )
+        if not row:
+            return None
+        return {
+            "room_id": row[0],
+            "staff_user": row[1],
+            "event_id": row[2],
+            "content_hash": row[3],
+            "updated_ts": row[4],
+        }
+
+    async def dm_pinned_link_upsert(
+        self,
+        room_id: str,
+        staff_user: str,
+        event_id: str,
+        content_hash: str,
+    ) -> None:
+        """Record or update the pinned-links message for a 2-person staff DM."""
+        await self._db_pool.simple_upsert(
+            table="staff_dm_pinned_links",
+            keyvalues={"room_id": room_id},
+            values={
+                "staff_user": staff_user,
+                "event_id": event_id,
+                "content_hash": content_hash,
+                "updated_ts": _now_ms(),
+            },
+            desc="staff_dm_pinned_link_upsert",
+        )
+
+    async def dm_pinned_link_delete(self, room_id: str) -> int:
+        """Delete tracked pinned-links row for a 2-person staff DM."""
+        return await self._db_pool.simple_delete(
+            table="staff_dm_pinned_links",
+            keyvalues={"room_id": room_id},
+            desc="staff_dm_pinned_link_delete",
+        )
+
+    # ---------------------------------------------------- elementx oauth2 bridge
+    async def oauth2_client_create(
+        self,
+        client_id: str,
+        client_name: Optional[str],
+        redirect_uris: List[str],
+        metadata: Dict[str, Any],
+    ) -> None:
+        await self._db_pool.simple_insert(
+            table="staff_oauth2_clients",
+            values={
+                "client_id": client_id,
+                "client_name": client_name,
+                "redirect_uris_json": json.dumps(redirect_uris),
+                "metadata_json": json.dumps(metadata),
+                "created_ts": _now_ms(),
+            },
+            desc="staff_oauth2_client_create",
+        )
+
+    async def oauth2_client_get(self, client_id: str) -> Optional[Dict[str, Any]]:
+        row = await self._db_pool.simple_select_one(
+            table="staff_oauth2_clients",
+            keyvalues={"client_id": client_id},
+            retcols=(
+                "client_id",
+                "client_name",
+                "redirect_uris_json",
+                "metadata_json",
+                "created_ts",
+            ),
+            allow_none=True,
+            desc="staff_oauth2_client_get",
+        )
+        if not row:
+            return None
+        return {
+            "client_id": row[0],
+            "client_name": row[1],
+            "redirect_uris": json.loads(row[2]),
+            "metadata": json.loads(row[3]),
+            "created_ts": row[4],
+        }
+
+    async def oauth2_code_insert(
+        self,
+        code_hash: str,
+        client_id: str,
+        redirect_uri: str,
+        scope: str,
+        code_challenge: str,
+        code_challenge_method: str,
+        user_id: str,
+        device_id: str,
+        access_token: str,
+        expires_ts: int,
+    ) -> None:
+        now = _now_ms()
+
+        def _txn(txn):
+            # Opportunistically prune expired authorization codes
+            txn.execute(
+                "DELETE FROM staff_oauth2_codes WHERE expires_ts < ?",
+                (now - 60_000,),
+            )
+            txn.execute(
+                "INSERT INTO staff_oauth2_codes ("
+                "  code_hash, client_id, redirect_uri, scope, code_challenge,"
+                "  code_challenge_method, user_id, device_id, access_token, expires_ts, used"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (
+                    code_hash,
+                    client_id,
+                    redirect_uri,
+                    scope,
+                    code_challenge,
+                    code_challenge_method,
+                    user_id,
+                    device_id,
+                    access_token,
+                    expires_ts,
+                ),
+            )
+
+        await self._db_pool.runInteraction("staff_oauth2_code_insert", _txn)
+
+    async def oauth2_code_consume(self, code_hash: str) -> Optional[Dict[str, Any]]:
+        """Atomically consume a single-use authorization code if unused and unexpired."""
+        now = _now_ms()
+
+        def _txn(txn):
+            txn.execute(
+                "SELECT client_id, redirect_uri, scope, code_challenge,"
+                "       code_challenge_method, user_id, device_id, access_token,"
+                "       expires_ts, used "
+                "FROM staff_oauth2_codes WHERE code_hash = ?",
+                (code_hash,),
+            )
+            row = txn.fetchone()
+            if not row:
+                return None
+            # Delete immediately so replay is impossible even on error
+            txn.execute(
+                "DELETE FROM staff_oauth2_codes WHERE code_hash = ?",
+                (code_hash,),
+            )
+            if int(row[9]) != 0 or int(row[8]) < now:
+                return None
+            return {
+                "client_id": row[0],
+                "redirect_uri": row[1],
+                "scope": row[2],
+                "code_challenge": row[3],
+                "code_challenge_method": row[4],
+                "user_id": row[5],
+                "device_id": row[6],
+                "access_token": row[7],
+                "expires_ts": int(row[8]),
+            }
+
+        return await self._db_pool.runInteraction("staff_oauth2_code_consume", _txn)
+
+    async def oauth2_refresh_insert(
+        self,
+        refresh_hash: str,
+        client_id: str,
+        user_id: str,
+        device_id: str,
+        access_token: str,
+        scope: str,
+    ) -> None:
+        await self._db_pool.simple_insert(
+            table="staff_oauth2_refresh_tokens",
+            values={
+                "refresh_hash": refresh_hash,
+                "client_id": client_id,
+                "user_id": user_id,
+                "device_id": device_id,
+                "access_token": access_token,
+                "scope": scope,
+                "created_ts": _now_ms(),
+            },
+            desc="staff_oauth2_refresh_insert",
+        )
+
+    async def oauth2_refresh_consume(
+        self, refresh_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        def _txn(txn):
+            txn.execute(
+                "SELECT client_id, user_id, device_id, access_token, scope "
+                "FROM staff_oauth2_refresh_tokens WHERE refresh_hash = ?",
+                (refresh_hash,),
+            )
+            row = txn.fetchone()
+            if not row:
+                return None
+            txn.execute(
+                "DELETE FROM staff_oauth2_refresh_tokens WHERE refresh_hash = ?",
+                (refresh_hash,),
+            )
+            return {
+                "client_id": row[0],
+                "user_id": row[1],
+                "device_id": row[2],
+                "access_token": row[3],
+                "scope": row[4],
+            }
+
+        return await self._db_pool.runInteraction("staff_oauth2_refresh_consume", _txn)
+
+    async def oauth2_refresh_delete_by_access_token(self, access_token: str) -> int:
+        return await self._db_pool.simple_delete(
+            table="staff_oauth2_refresh_tokens",
+            keyvalues={"access_token": access_token},
+            desc="staff_oauth2_refresh_delete_by_access_token",
         )
 
