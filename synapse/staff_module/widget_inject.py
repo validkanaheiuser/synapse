@@ -12,6 +12,7 @@
 # system messages never appear.
 #
 
+from collections.abc import Mapping
 import hashlib
 import html
 import json
@@ -427,6 +428,15 @@ class WidgetInjector:
         (used when pruning Classic-only DMs or when all widgets are deleted)."""
         tracked = await self._store.dm_pinned_link_get(room_id)
         if tracked is None:
+            # Self-heal if an already stealth-redacted pin event is still referenced
+            # in m.room.pinned_events (e.g. from frozen tuple state before this fix).
+            cleaned_id = await self._prune_redacted_pins(room_id, staff_user)
+            if cleaned_id is not None:
+                return {
+                    "room_id": room_id,
+                    "status": "pruned",
+                    "event_id": cleaned_id,
+                }
             return {"room_id": room_id, "status": "noop", "event_id": None}
 
         old_event_id = tracked["event_id"]
@@ -568,7 +578,7 @@ class WidgetInjector:
                 extra_creators = (create_ev.content or {}).get(
                     "additional_creators"
                 )
-                if isinstance(extra_creators, list):
+                if isinstance(extra_creators, (list, tuple)):
                     creators.update(
                         x for x in extra_creators if isinstance(x, str)
                     )
@@ -654,9 +664,9 @@ class WidgetInjector:
             pin_ev = None
 
         current_pinned: List[str] = []
-        if pin_ev is not None and isinstance(pin_ev.content, dict):
+        if pin_ev is not None and isinstance(pin_ev.content, Mapping):
             raw_list = pin_ev.content.get("pinned")
-            if isinstance(raw_list, list):
+            if isinstance(raw_list, (list, tuple)):
                 current_pinned = [x for x in raw_list if isinstance(x, str)]
 
         if event_id in current_pinned:
@@ -685,10 +695,10 @@ class WidgetInjector:
         except Exception:
             pin_ev = None
 
-        if pin_ev is None or not isinstance(pin_ev.content, dict):
+        if pin_ev is None or not isinstance(pin_ev.content, Mapping):
             return False
         raw_list = pin_ev.content.get("pinned")
-        if not isinstance(raw_list, list) or event_id not in raw_list:
+        if not isinstance(raw_list, (list, tuple)) or event_id not in raw_list:
             return False
 
         new_pinned = [
@@ -703,6 +713,50 @@ class WidgetInjector:
             state_key="",
         )
         return True
+
+    async def _prune_redacted_pins(
+        self, room_id: str, staff_user: str
+    ) -> Optional[str]:
+        """Remove any already stealth-redacted event IDs from `m.room.pinned_events`."""
+        state = self._hs.get_storage_controllers().state
+        try:
+            pin_ev = await state.get_current_state_event(
+                room_id, PINNED_EVENTS_TYPE, ""
+            )
+        except Exception:
+            pin_ev = None
+        if pin_ev is None or not isinstance(pin_ev.content, Mapping):
+            return None
+        raw_list = pin_ev.content.get("pinned")
+        if not isinstance(raw_list, (list, tuple)) or not raw_list:
+            return None
+
+        check_stealth = getattr(self._store, "is_stealth_redacted", None)
+        if not callable(check_stealth):
+            return None
+
+        kept: List[str] = []
+        removed: List[str] = []
+        for x in raw_list:
+            if not isinstance(x, str):
+                continue
+            if await check_stealth(x):
+                removed.append(x)
+            else:
+                kept.append(x)
+
+        if not removed:
+            return None
+
+        await send_event_as(
+            self._hs,
+            sender=staff_user,
+            room_id=room_id,
+            event_type=PINNED_EVENTS_TYPE,
+            content={"pinned": kept},
+            state_key="",
+        )
+        return removed[0]
 
     async def sync_pinned_links_for_dm(
         self,
