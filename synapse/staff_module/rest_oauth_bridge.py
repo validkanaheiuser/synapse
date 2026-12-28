@@ -30,6 +30,7 @@
 
 import base64
 import hashlib
+import hmac
 import html
 import json
 import logging
@@ -37,7 +38,8 @@ import re
 import secrets
 import time
 import urllib.parse
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple
 
 from synapse.api.errors import Codes, LoginError, SynapseError
 from synapse.http.server import (
@@ -57,8 +59,240 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CODE_TTL_MS = 5 * 60 * 1000  # 5 minutes
+_CHALLENGE_TTL_MS = 10 * 60 * 1000  # 10 minutes
+_MIN_REG_FILL_MS = 1200  # minimum 1.2s human interaction before registration submit
+_BROWSER_FALLBACK_REDIRECT = b"https://google.com"
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._=\-]{1,64}$")
 _REDIRECT_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:/")
+
+
+def _get_real_client_ip(request: "SynapseRequest") -> str:
+    """Extract real client IP behind Cloudflare / HAProxy."""
+    try:
+        cf_ip = request.getHeader(b"CF-Connecting-IP") or request.getHeader(
+            b"cf-connecting-ip"
+        )
+        if cf_ip:
+            s = (
+                cf_ip.decode("ascii", errors="ignore")
+                if isinstance(cf_ip, bytes)
+                else str(cf_ip)
+            ).strip()
+            if s:
+                return s
+        xff = request.getHeader(b"X-Forwarded-For") or request.getHeader(
+            b"x-forwarded-for"
+        )
+        if xff:
+            s = (
+                xff.decode("ascii", errors="ignore")
+                if isinstance(xff, bytes)
+                else str(xff)
+            )
+            first = s.split(",", 1)[0].strip()
+            if first:
+                return first
+        ip = request.getClientIP()
+        if ip:
+            return str(ip)
+    except Exception:
+        pass
+    return "0.0.0.0"
+
+
+class _OAuthSecurityGuard:
+    """Bounded in-memory sliding-window rate limiter & brute-force guard for `/oauth2/*`."""
+
+    MAX_KEYS = 16384
+
+    def __init__(self) -> None:
+        self._buckets: Dict[str, Deque[float]] = {}
+        self._fail_buckets: Dict[str, Deque[float]] = {}
+        self._lockouts: Dict[str, float] = {}
+
+    def _prune_if_needed(self, store: Dict[str, Any]) -> None:
+        if len(store) >= self.MAX_KEYS:
+            # Drop oldest ~25% entries to keep memory strictly bounded
+            for k in list(store.keys())[: self.MAX_KEYS // 4]:
+                store.pop(k, None)
+
+    def check_rate(
+        self, key: str, limit: int, window_sec: float, now: Optional[float] = None
+    ) -> bool:
+        """Return True if within rate limit, False if exceeded."""
+        t = time.monotonic() if now is None else now
+        q = self._buckets.get(key)
+        if q is None:
+            self._prune_if_needed(self._buckets)
+            q = deque()
+            self._buckets[key] = q
+        cutoff = t - window_sec
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            return False
+        q.append(t)
+        return True
+
+    def is_locked_out(self, ip: str, username: str, now: Optional[float] = None) -> int:
+        """Return remaining lockout seconds (>0) if locked out, else 0."""
+        t = time.monotonic() if now is None else now
+        rem = 0.0
+        for k in (f"ip_usr:{ip}:{username}", f"usr:{username}"):
+            until = self._lockouts.get(k, 0.0)
+            if until > t:
+                rem = max(rem, until - t)
+            elif until:
+                self._lockouts.pop(k, None)
+        return int(rem + 0.999) if rem > 0 else 0
+
+    def record_auth_failure(
+        self, ip: str, username: str, now: Optional[float] = None
+    ) -> None:
+        t = time.monotonic() if now is None else now
+        rules = (
+            (f"ip_usr:{ip}:{username}", 5, 300.0, 120.0),
+            (f"usr:{username}", 12, 300.0, 120.0),
+        )
+        for key, max_fails, win_sec, lock_sec in rules:
+            q = self._fail_buckets.get(key)
+            if q is None:
+                self._prune_if_needed(self._fail_buckets)
+                q = deque()
+                self._fail_buckets[key] = q
+            cutoff = t - win_sec
+            while q and q[0] <= cutoff:
+                q.popleft()
+            q.append(t)
+            if len(q) >= max_fails:
+                self._prune_if_needed(self._lockouts)
+                self._lockouts[key] = t + lock_sec
+                q.clear()
+
+    def clear_auth_failures(self, ip: str, username: str) -> None:
+        self._fail_buckets.pop(f"ip_usr:{ip}:{username}", None)
+        self._lockouts.pop(f"ip_usr:{ip}:{username}", None)
+
+
+_OAUTH_GUARD = _OAuthSecurityGuard()
+
+
+def _get_hmac_secret(hs: "HomeServer") -> bytes:
+    key_cfg = getattr(hs.config, "key", None)
+    raw = (
+        getattr(key_cfg, "form_secret", None)
+        or getattr(key_cfg, "macaroon_secret_key", None)
+        or getattr(getattr(hs.config, "staff", None), "staff_admin_secret", None)
+        or hs.hostname
+    )
+    return str(raw).encode("utf-8")
+
+
+def mint_oauth_challenge_token(
+    hs: "HomeServer",
+    *,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    mode: str,
+    now_ms: int,
+) -> str:
+    payload = f"{client_id}|{redirect_uri}|{code_challenge}|{mode}|{now_ms}".encode(
+        "utf-8"
+    )
+    sig = hmac.new(_get_hmac_secret(hs), payload, hashlib.sha256).hexdigest()
+    return f"{now_ms}.{sig}"
+
+
+def verify_oauth_challenge_token(
+    hs: "HomeServer",
+    token: str,
+    *,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    mode: str,
+    now_ms: int,
+    require_human_delay: bool = False,
+) -> Optional[str]:
+    """Return None if valid, or a Vietnamese error string if invalid/expired."""
+    if not token or "." not in token:
+        return "Phiên xác thực không hợp lệ hoặc đã hết hạn. Vui lòng mở lại từ ứng dụng."
+    ts_str, _, sig = token.partition(".")
+    if not ts_str.isdigit() or len(sig) != 64:
+        return "Phiên xác thực không hợp lệ."
+    issued_ms = int(ts_str)
+    age_ms = now_ms - issued_ms
+    if age_ms < -5000 or age_ms > _CHALLENGE_TTL_MS:
+        return "Phiên xác thực đã hết hạn (quá 10 phút). Vui lòng đóng và mở lại từ ứng dụng."
+    if require_human_delay and age_ms < _MIN_REG_FILL_MS:
+        return "Thao tác quá nhanh, vui lòng thử lại."
+    expected = mint_oauth_challenge_token(
+        hs,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        mode=mode,
+        now_ms=issued_ms,
+    )
+    if not secrets.compare_digest(token, expected):
+        return "Phiên xác thực không khớp. Vui lòng mở lại từ ứng dụng."
+    return None
+
+
+def _allowed_cors_origins(hs: "HomeServer") -> Set[str]:
+    origins: Set[str] = {"https://storage.googleapis.com"}
+    try:
+        base_url = hs.config.server.public_baseurl.rstrip("/")
+        p = urllib.parse.urlsplit(base_url)
+        if p.scheme and p.netloc:
+            origins.add(f"{p.scheme.lower()}://{p.netloc.lower()}")
+    except Exception:
+        pass
+    staff_cfg = getattr(hs.config, "staff", None)
+    for attr in (
+        "staff_elementx_oauth_authorize_url",
+        "staff_elementx_oauth_account_url",
+    ):
+        ext = getattr(staff_cfg, attr, None) if staff_cfg is not None else None
+        if isinstance(ext, str) and ext.startswith("https://"):
+            p = urllib.parse.urlsplit(ext)
+            if p.scheme and p.netloc:
+                origins.add(f"{p.scheme.lower()}://{p.netloc.lower()}")
+    return origins
+
+
+def _apply_strict_oauth_cors(
+    request: "SynapseRequest", hs: "HomeServer"
+) -> bool:
+    """Apply strict Origin-checked CORS headers. Returns False if an explicit
+    Origin header is present and NOT in the allowed set."""
+    raw_origin = None
+    try:
+        raw_origin = request.getHeader(b"Origin") or request.getHeader(b"origin")
+    except Exception:
+        pass
+    if not raw_origin:
+        return True
+    origin = (
+        raw_origin.decode("latin1", errors="ignore")
+        if isinstance(raw_origin, bytes)
+        else str(raw_origin)
+    ).strip()
+    norm_origin = origin.rstrip("/").lower()
+    allowed = _allowed_cors_origins(hs)
+    if norm_origin not in allowed:
+        return False
+    request.setHeader(b"Access-Control-Allow-Origin", origin.encode("latin1"))
+    request.setHeader(b"Vary", b"Origin")
+    request.setHeader(
+        b"Access-Control-Allow-Methods", b"GET, HEAD, POST, OPTIONS"
+    )
+    request.setHeader(
+        b"Access-Control-Allow-Headers",
+        b"X-Requested-With, Content-Type, Accept, Authorization",
+    )
+    return True
 
 _DEVICE_SCOPE_PREFIXES = (
     "urn:matrix:org.matrix.msc2967.client:device:",
@@ -764,6 +998,9 @@ def _render_authorize_page(
         else f"""<form id="auth-form" method="POST" action="/oauth2/authorize" autocomplete="on" novalidate>
     {hidden_inputs}
     <input type="hidden" name="form_mode" value="{esc('register' if is_reg else 'login', True)}">
+    <div style="position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden" aria-hidden="true">
+      <input type="text" name="website_url" value="" tabindex="-1" autocomplete="off">
+    </div>
 
     <div class="field">
       <label for="username">Tên đăng nhập</label>
@@ -994,6 +1231,12 @@ class OAuthRegisterClientServlet(RestServlet):
         self.store = store
 
     async def on_POST(self, request: "SynapseRequest") -> Tuple[int, JsonDict]:
+        client_ip = _get_real_client_ip(request)
+        if not _OAUTH_GUARD.check_rate(f"dcr:{client_ip}", limit=10, window_sec=60.0):
+            return 429, {
+                "error": "rate_limited",
+                "error_description": "Too many client registrations from this IP",
+            }
         try:
             body = parse_json_object_from_request(request)
         except Exception:
@@ -1003,12 +1246,18 @@ class OAuthRegisterClientServlet(RestServlet):
             }
 
         raw_uris = body.get("redirect_uris")
-        if not isinstance(raw_uris, list) or not raw_uris or not all(
-            isinstance(u, str) and is_valid_redirect_uri(u) for u in raw_uris
+        if (
+            not isinstance(raw_uris, list)
+            or not raw_uris
+            or len(raw_uris) > 6
+            or not all(
+                isinstance(u, str) and len(u) <= 256 and is_valid_redirect_uri(u)
+                for u in raw_uris
+            )
         ):
             return 400, {
                 "error": "invalid_redirect_uri",
-                "error_description": "redirect_uris must be a non-empty list of valid redirect URIs",
+                "error_description": "redirect_uris must be a list of 1..6 valid redirect URIs",
             }
 
         client_id = "elx_" + secrets.token_urlsafe(18)
@@ -1142,23 +1391,29 @@ class OAuthAuthorizeServlet(RestServlet):
     async def on_OPTIONS(
         self, request: "SynapseRequest"
     ) -> Tuple[int, JsonDict]:
-        set_cors_headers(request)
+        if not _apply_strict_oauth_cors(request, self.hs):
+            return 403, {"ok": False, "error": "Origin not permitted"}
         return 204, {}
 
     async def on_GET(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
-        set_cors_headers(request)
+        if not _apply_strict_oauth_cors(request, self.hs):
+            return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
         wants_json = _wants_json_response(request)
+        client_ip = _get_real_client_ip(request)
+        if not _OAUTH_GUARD.check_rate(f"authz_get:{client_ip}", limit=30, window_sec=60.0):
+            if wants_json:
+                return 429, {"ok": False, "error": "Bạn thao tác quá nhanh. Vui lòng thử lại sau ít phút."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
         params, _, err = await self._validate_oauth_params(request)
         if err or params is None:
             if wants_json:
                 return 400, {"ok": False, "fatal": True, "error": err or "Yêu cầu OAuth2 không hợp lệ."}
-            respond_with_html(
-                request,
-                400,
-                _render_oauth_error_page(self.hs.hostname, err or ""),
-            )
+            # Direct normal browser visit without valid Element X OAuth PKCE session -> redirect to Google!
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
             return None
 
         reg_enabled = bool(self.hs.config.registration.enable_registration)
@@ -1177,6 +1432,16 @@ class OAuthAuthorizeServlet(RestServlet):
         elif is_create_prompt and reg_enabled and captcha_enabled and not captcha_configured:
             warn = "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
 
+        now_ms = int(self.hs.get_clock().time_msec())
+        challenge_token = mint_oauth_challenge_token(
+            self.hs,
+            client_id=params["client_id"],
+            redirect_uri=params["redirect_uri"],
+            code_challenge=params["code_challenge"],
+            mode=mode,
+            now_ms=now_ms,
+        )
+
         if wants_json:
             return 200, {
                 "ok": True,
@@ -1186,15 +1451,18 @@ class OAuthAuthorizeServlet(RestServlet):
                 "recaptcha_site_key": site_key if captcha_configured else "",
                 "username": initial_user,
                 "warning": warn,
+                "challenge_token": challenge_token,
             }
 
+        oauth_params_with_tok = dict(params)
+        oauth_params_with_tok["challenge_token"] = challenge_token
         page = _render_authorize_page(
             server_name=self.hs.hostname,
             mode=mode,
             reg_enabled=reg_enabled,
             captcha_enabled=captcha_enabled and captcha_configured,
             recaptcha_site_key=site_key if captcha_configured else "",
-            oauth_params=params,
+            oauth_params=oauth_params_with_tok,
             username_val=initial_user,
             error_msg=warn,
         )
@@ -1204,27 +1472,45 @@ class OAuthAuthorizeServlet(RestServlet):
     async def on_POST(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
-        set_cors_headers(request)
+        if not _apply_strict_oauth_cors(request, self.hs):
+            return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
         form = _parse_form_or_json(request)
         wants_json = _wants_json_response(request, form)
+        client_ip = _get_real_client_ip(request)
+
+        # Anti-bot honeypot field: real humans never see or fill `website_url`
+        honeypot = (form.get("website_url") or _arg_str(request, "website_url")).strip()
+        if honeypot:
+            logger.warning("STAFF OAuth2: blocked honeypot submission from %s", client_ip)
+            if wants_json:
+                return 403, {"ok": False, "fatal": True, "error": "Yêu cầu bị từ chối."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        rate_ok = _OAUTH_GUARD.check_rate(
+            f"authz_post:{client_ip}", limit=12, window_sec=60.0
+        )
+        if not rate_ok and wants_json:
+            return 429, {
+                "ok": False,
+                "error": "Bạn gửi yêu cầu quá nhanh. Vui lòng đợi 1 phút rồi thử lại.",
+            }
+
         params, client, err = await self._validate_oauth_params(request, form)
         if err or params is None or client is None:
             if wants_json:
                 return 400, {"ok": False, "fatal": True, "error": err or "Yêu cầu OAuth2 không hợp lệ."}
-            respond_with_html(
-                request,
-                400,
-                _render_oauth_error_page(self.hs.hostname, err or ""),
-            )
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
             return None
 
         reg_enabled = bool(self.hs.config.registration.enable_registration)
         captcha_enabled, site_key, secret_key, captcha_configured = (
             self._captcha_settings()
         )
-        form_mode = (form.get("form_mode") or _arg_str(request, "form_mode", "login")).strip()
+        expected_mode = "register" if params["prompt"] == "create" else "login"
+        form_mode = (form.get("form_mode") or _arg_str(request, "form_mode", expected_mode)).strip()
         if form_mode not in ("login", "register"):
-            form_mode = "login"
+            form_mode = expected_mode
 
         raw_username = (form.get("username") or _arg_str(request, "username")).strip()
         localpart = _normalize_localpart(raw_username, self.hs.hostname)
@@ -1234,27 +1520,70 @@ class OAuthAuthorizeServlet(RestServlet):
             if "password_confirm" in form
             else _arg_str(request, "password_confirm")
         )
+        now_ms = int(self.hs.get_clock().time_msec())
 
-        def _fail(message: str) -> Optional[Tuple[int, JsonDict]]:
+        def _fail(message: str, status: int = 200) -> Optional[Tuple[int, JsonDict]]:
             if wants_json:
-                return 200, {"ok": False, "error": message}
+                return status, {"ok": False, "error": message}
+            oauth_params_retry = dict(params)
+            oauth_params_retry["challenge_token"] = mint_oauth_challenge_token(
+                self.hs,
+                client_id=params["client_id"],
+                redirect_uri=params["redirect_uri"],
+                code_challenge=params["code_challenge"],
+                mode=form_mode,
+                now_ms=now_ms,
+            )
             page = _render_authorize_page(
                 server_name=self.hs.hostname,
                 mode=form_mode,
                 reg_enabled=reg_enabled,
                 captcha_enabled=captcha_enabled and captcha_configured,
                 recaptcha_site_key=site_key if captcha_configured else "",
-                oauth_params=params,
+                oauth_params=oauth_params_retry,
                 username_val=localpart,
                 error_msg=message,
             )
             respond_with_html(request, 200, page)
             return None
 
+        if not rate_ok:
+            return _fail("Bạn gửi yêu cầu quá nhanh. Vui lòng đợi 1 phút rồi thử lại.")
+
+        # Prevent cross-mode tampering: cannot submit register on a login session or vice versa
+        if wants_json and form_mode != expected_mode:
+            return _fail("Chế độ xác thực không khớp với phiên của ứng dụng.")
+
+        # Verify signed HMAC challenge_token for all external CORS JSON requests (and HTML forms carrying it)
+        submitted_challenge = (
+            form.get("challenge_token") or _arg_str(request, "challenge_token")
+        ).strip()
+        if wants_json or submitted_challenge:
+            tok_err = verify_oauth_challenge_token(
+                self.hs,
+                submitted_challenge,
+                client_id=params["client_id"],
+                redirect_uri=params["redirect_uri"],
+                code_challenge=params["code_challenge"],
+                mode=form_mode,
+                now_ms=now_ms,
+                require_human_delay=(form_mode == "register"),
+            )
+            if tok_err:
+                return _fail(tok_err)
+
         if not localpart or not password:
             return _fail("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.")
+        if len(localpart) > 64:
+            return _fail("Tên đăng nhập không hợp lệ.")
         if len(password) < 6 or len(password) > 128:
             return _fail("Mật khẩu phải có độ dài từ 6 đến 128 ký tự.")
+
+        lock_rem = _OAUTH_GUARD.is_locked_out(client_ip, localpart)
+        if lock_rem > 0:
+            return _fail(
+                f"Tài khoản tạm khóa đăng nhập {lock_rem} giây do thử sai quá nhiều lần. Vui lòng đợi rồi thử lại."
+            )
 
         auth_handler = self.hs.get_auth_handler()
         reg_handler = self.hs.get_registration_handler()
@@ -1267,6 +1596,12 @@ class OAuthAuthorizeServlet(RestServlet):
                 return _fail("Tên đăng nhập phải có độ dài từ 3 đến 32 ký tự.")
             if password != password_confirm:
                 return _fail("Mật khẩu nhập lại không khớp.")
+            if not _OAUTH_GUARD.check_rate(
+                f"reg_quota:{client_ip}", limit=4, window_sec=600.0
+            ):
+                return _fail(
+                    "Mạng của bạn vừa tạo quá nhiều tài khoản mới. Vui lòng thử lại sau 10 phút."
+                )
             if captcha_enabled:
                 if not captcha_configured:
                     return _fail(
@@ -1277,9 +1612,9 @@ class OAuthAuthorizeServlet(RestServlet):
                     return _fail(cap_err)
 
             try:
-                # Apply Synapse's registration rate limiter per client IP
+                # Apply Synapse's registration rate limiter per real client IP
                 await self.hs.get_registration_ratelimiter().ratelimit(
-                    None, request.getClientIP()
+                    None, client_ip
                 )
             except SynapseError as e:
                 return _fail(_friendly_synapse_error(e))
@@ -1308,7 +1643,9 @@ class OAuthAuthorizeServlet(RestServlet):
                     },
                     ratelimit=True,
                 )
+                _OAUTH_GUARD.clear_auth_failures(client_ip, localpart)
             except (LoginError, SynapseError) as e:
+                _OAUTH_GUARD.record_auth_failure(client_ip, localpart)
                 return _fail(_friendly_synapse_error(e))
             except Exception:
                 logger.exception("STAFF OAuth2: login failed for %r", localpart)
@@ -1378,6 +1715,12 @@ class OAuthTokenServlet(RestServlet):
         self.store = store
 
     async def on_POST(self, request: "SynapseRequest") -> Tuple[int, JsonDict]:
+        client_ip = _get_real_client_ip(request)
+        if not _OAUTH_GUARD.check_rate(f"token:{client_ip}", limit=25, window_sec=60.0):
+            return 429, {
+                "error": "rate_limited",
+                "error_description": "Too many token requests from this IP",
+            }
         request.setHeader(b"Cache-Control", b"no-store")
         request.setHeader(b"Pragma", b"no-cache")
 
@@ -1514,6 +1857,12 @@ class OAuthRevokeServlet(RestServlet):
         self.store = store
 
     async def on_POST(self, request: "SynapseRequest") -> Tuple[int, JsonDict]:
+        client_ip = _get_real_client_ip(request)
+        if not _OAUTH_GUARD.check_rate(f"revoke:{client_ip}", limit=25, window_sec=60.0):
+            return 429, {
+                "error": "rate_limited",
+                "error_description": "Too many revocation requests from this IP",
+            }
         form = _parse_form_or_json(request)
         token = form.get("token", "").strip()
         if not token:
@@ -1678,20 +2027,79 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
     async def on_OPTIONS(
         self, request: "SynapseRequest"
     ) -> Tuple[int, JsonDict]:
-        set_cors_headers(request)
+        if not _apply_strict_oauth_cors(request, self.hs):
+            return 403, {"ok": False, "error": "Origin not permitted"}
         return 204, {}
 
-    async def on_GET(self, request: "SynapseRequest") -> None:
-        set_cors_headers(request)
+    async def on_GET(
+        self, request: "SynapseRequest"
+    ) -> Optional[Tuple[int, JsonDict]]:
+        if not _apply_strict_oauth_cors(request, self.hs):
+            if _wants_json_response(request):
+                return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+        wants_json = _wants_json_response(request)
+        client_ip = _get_real_client_ip(request)
+        if not _OAUTH_GUARD.check_rate(f"acct_get:{client_ip}", limit=30, window_sec=60.0):
+            if wants_json:
+                return 429, {"ok": False, "error": "Bạn thao tác quá nhanh. Vui lòng đợi ít phút."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+        if wants_json:
+            now_ms = int(self.hs.get_clock().time_msec())
+            tok = mint_oauth_challenge_token(
+                self.hs,
+                client_id="account",
+                redirect_uri="account",
+                code_challenge="account",
+                mode="account",
+                now_ms=now_ms,
+            )
+            return 200, {"ok": True, "challenge_token": tok}
+        # Only render self-service account page when invoked with Element X account action param;
+        # direct browser probes redirect straight to Google.
+        if not _arg_str(request, "action") and not _arg_str(request, "view"):
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
         respond_with_html(request, 200, self._render())
         return None
 
     async def on_POST(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
-        set_cors_headers(request)
+        if not _apply_strict_oauth_cors(request, self.hs):
+            return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
         form = _parse_form_or_json(request)
         wants_json = _wants_json_response(request, form)
+        client_ip = _get_real_client_ip(request)
+        honeypot = (form.get("website_url") or _arg_str(request, "website_url")).strip()
+        if honeypot:
+            if wants_json:
+                return 403, {"ok": False, "fatal": True, "error": "Yêu cầu bị từ chối."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+        if not _OAUTH_GUARD.check_rate(f"acct_post:{client_ip}", limit=10, window_sec=60.0):
+            if wants_json:
+                return 429, {"ok": False, "error": "Bạn thao tác quá nhanh. Vui lòng đợi 1 phút rồi thử lại."}
+            respond_with_html(request, 429, self._render("Bạn thao tác quá nhanh. Vui lòng đợi 1 phút rồi thử lại."))
+            return None
+        if wants_json:
+            submitted_challenge = (
+                form.get("challenge_token") or _arg_str(request, "challenge_token")
+            ).strip()
+            now_ms = int(self.hs.get_clock().time_msec())
+            tok_err = verify_oauth_challenge_token(
+                self.hs,
+                submitted_challenge,
+                client_id="account",
+                redirect_uri="account",
+                code_challenge="account",
+                mode="account",
+                now_ms=now_ms,
+            )
+            if tok_err:
+                return 200, {"ok": False, "error": tok_err}
         localpart = _normalize_localpart(
             form.get("username") or _arg_str(request, "username"),
             self.hs.hostname,
@@ -1712,6 +2120,11 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
 
         if not localpart or not old_pw or not new_pw:
             return _acct_resp("Vui lòng điền đầy đủ thông tin.")
+        lock_rem = _OAUTH_GUARD.is_locked_out(client_ip, localpart)
+        if lock_rem > 0:
+            return _acct_resp(
+                f"Tài khoản tạm khóa {lock_rem} giây do nhập sai mật khẩu quá nhiều lần."
+            )
         if len(new_pw) < 6 or len(new_pw) > 128:
             return _acct_resp("Mật khẩu mới phải có từ 6 đến 128 ký tự.")
         if new_pw != confirm_pw:
@@ -1727,12 +2140,14 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
                 },
                 ratelimit=True,
             )
+            _OAUTH_GUARD.clear_auth_failures(client_ip, localpart)
             pw_hash = await auth_handler.hash(new_pw)
             await self.hs.get_set_password_handler().set_password(
                 user_id, pw_hash, logout_devices=False
             )
             return _acct_resp("Đã cập nhật mật khẩu thành công!", ok=True)
         except (LoginError, SynapseError) as e:
+            _OAUTH_GUARD.record_auth_failure(client_ip, localpart)
             return _acct_resp(_friendly_synapse_error(e))
         except Exception:
             logger.exception("STAFF OAuth2: password change failed for %r", localpart)

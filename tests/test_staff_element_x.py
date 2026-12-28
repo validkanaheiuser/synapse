@@ -636,6 +636,82 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         self.assertIn("Mật khẩu nhập lại không khớp.", reg_html)
         self.assertIn("captcha-loader", reg_html)
 
+    def test_oauth_security_guard_lockout_and_hmac_challenge_token(self) -> None:
+        from synapse.staff_module.rest_oauth_bridge import (
+            _OAuthSecurityGuard,
+            mint_oauth_challenge_token,
+            verify_oauth_challenge_token,
+        )
+
+        guard = _OAuthSecurityGuard()
+        # Rate limiter enforces sliding-window cap per key
+        for _ in range(3):
+            self.assertTrue(guard.check_rate("test_ip", limit=3, window_sec=60.0, now=100.0))
+        self.assertFalse(guard.check_rate("test_ip", limit=3, window_sec=60.0, now=101.0))
+        self.assertTrue(guard.check_rate("test_ip", limit=3, window_sec=60.0, now=161.0))
+
+        # Brute-force lockout triggers after 5 failed attempts on (ip, user)
+        for i in range(4):
+            guard.record_auth_failure("1.2.3.4", "victim", now=200.0 + i)
+            self.assertEqual(guard.is_locked_out("1.2.3.4", "victim", now=205.0), 0)
+        guard.record_auth_failure("1.2.3.4", "victim", now=205.0)
+        self.assertGreater(guard.is_locked_out("1.2.3.4", "victim", now=206.0), 100)
+        # Other IPs are not locked out by single-IP attack
+        self.assertEqual(guard.is_locked_out("5.6.7.8", "victim", now=206.0), 0)
+
+        hs = SimpleNamespace(
+            hostname="xchat247.com",
+            config=SimpleNamespace(
+                key=SimpleNamespace(form_secret="unit_test_secret_key_123456")
+            ),
+        )
+        tok = mint_oauth_challenge_token(
+            hs,
+            client_id="elx_abc",
+            redirect_uri="io.element.android.x:/",
+            code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            mode="register",
+            now_ms=10_000,
+        )
+        # Too fast (< 1.2s) for registration -> rejected
+        self.assertIsNotNone(
+            verify_oauth_challenge_token(
+                hs,
+                tok,
+                client_id="elx_abc",
+                redirect_uri="io.element.android.x:/",
+                code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                mode="register",
+                now_ms=10_500,
+                require_human_delay=True,
+            )
+        )
+        # Valid after >= 1.2s -> accepted (None)
+        self.assertIsNone(
+            verify_oauth_challenge_token(
+                hs,
+                tok,
+                client_id="elx_abc",
+                redirect_uri="io.element.android.x:/",
+                code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                mode="register",
+                now_ms=12_000,
+                require_human_delay=True,
+            )
+        )
+        # Mode tampering (register token submitted on login) -> rejected
+        self.assertIsNotNone(
+            verify_oauth_challenge_token(
+                hs,
+                tok,
+                client_id="elx_abc",
+                redirect_uri="io.element.android.x:/",
+                code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                mode="login",
+                now_ms=12_000,
+            )
+        )
+
     async def test_oauth_token_pkce_exchange_single_use_and_refresh_rotation(
         self,
     ) -> None:
