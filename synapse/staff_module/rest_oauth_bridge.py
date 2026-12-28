@@ -72,6 +72,7 @@ _ALLOWED_NATIVE_SCHEME_RE = re.compile(
 )
 _NATIVE_SDK_UA_MARKERS = (
     "element x",
+    "elementx",
     "matrixrustsdk",
     "cfnetwork/",
     "okhttp/",
@@ -209,21 +210,15 @@ class _OAuthSecurityGuard:
     def validate_client_for_authorize(
         self, client_id: str, ip_subnet: str, db_created_ts: int, now_ms: int
     ) -> bool:
+        # Note: Do NOT enforce `reg_sub == ip_subnet` between native DCR and WebView!
+        # On iOS with iCloud Private Relay (and Android split-VPN / dual-stack 4G),
+        # native `Element X` uses carrier IP (`2401:d800:...`) while `ASWebAuthenticationSession`
+        # routes via Apple iCloud Private Relay (`2a09:bac2:...`).
         if db_created_ts and (now_ms - int(db_created_ts)) > _CLIENT_AUTHZ_TTL_MS:
             return False
         meta = self._client_meta.get(client_id)
-        if meta is not None:
-            if meta.get("completed"):
-                return False
-            reg_sub = meta.get("subnet") or ""
-            if (
-                reg_sub
-                and ip_subnet
-                and reg_sub not in ("127.0.0", "0.0.0")
-                and ip_subnet not in ("127.0.0", "0.0.0")
-                and reg_sub != ip_subnet
-            ):
-                return False
+        if meta is not None and meta.get("completed"):
+            return False
         return True
 
     def mark_client_completed(self, client_id: str) -> None:
@@ -332,19 +327,19 @@ def _get_hmac_secret(hs: "HomeServer") -> bytes:
 
 
 def mint_native_launch_ticket(
-    hs: "HomeServer", *, ip: str, now_ms: int
+    hs: "HomeServer", *, ip: str = "", now_ms: int
 ) -> str:
-    """Mint an IP-subnet-bound, 15-min HMAC launch ticket (`elx_k`) issued ONLY
-    to the native Element X mobile SDK via `auth_metadata`."""
+    """Mint a 15-min HMAC launch ticket (`elx_k`) issued ONLY to the native
+    Element X mobile SDK via `auth_metadata` (compatible with iOS iCloud Private
+    Relay / dual-stack carrier switching between native SDK and WebAuthSession)."""
     nonce = secrets.token_urlsafe(12)
-    sub = _ip_subnet(ip)
-    payload = f"elx_launch_v1|{sub}|{now_ms}|{nonce}".encode("utf-8")
+    payload = f"elx_launch_v2|{now_ms}|{nonce}".encode("utf-8")
     sig = hmac.new(_get_hmac_secret(hs), payload, hashlib.sha256).hexdigest()
     return f"{now_ms}.{nonce}.{sig}"
 
 
 def verify_native_launch_ticket(
-    hs: "HomeServer", ticket: str, *, ip: str, now_ms: int
+    hs: "HomeServer", ticket: str, *, ip: str = "", now_ms: int
 ) -> bool:
     if not ticket:
         return False
@@ -358,16 +353,20 @@ def verify_native_launch_ticket(
     age_ms = now_ms - issued_ms
     if age_ms < -5000 or age_ms > _LAUNCH_TICKET_TTL_MS:
         return False
+    secret = _get_hmac_secret(hs)
+    # Accept current v2 ticket (iCloud Private Relay safe) and any in-flight v1 ticket from same subnet
+    v2_sig = hmac.new(
+        secret, f"elx_launch_v2|{issued_ms}|{nonce}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if secrets.compare_digest(sig, v2_sig):
+        return True
     sub = _ip_subnet(ip)
-    # Allow loopback verifier interoperability alongside real client subnet match
-    for candidate_sub in ({sub, "127.0.0"} if sub in ("127.0.0", "0.0.0") else {sub}):
-        payload = f"elx_launch_v1|{candidate_sub}|{issued_ms}|{nonce}".encode("utf-8")
-        expected_sig = hmac.new(
-            _get_hmac_secret(hs), payload, hashlib.sha256
-        ).hexdigest()
-        if secrets.compare_digest(sig, expected_sig):
-            return True
-    return False
+    v1_sig = hmac.new(
+        secret,
+        f"elx_launch_v1|{sub}|{issued_ms}|{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return secrets.compare_digest(sig, v1_sig)
 
 
 def compute_account_app_capability(hs: "HomeServer") -> str:

@@ -685,10 +685,11 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
             ),
         )
 
-        # Native launch ticket bound to /24 IP subnet
-        lt = mint_native_launch_ticket(hs, ip="203.0.113.45", now_ms=50_000)
-        self.assertTrue(verify_native_launch_ticket(hs, lt, ip="203.0.113.99", now_ms=60_000))
-        self.assertFalse(verify_native_launch_ticket(hs, lt, ip="198.51.100.10", now_ms=60_000))
+        # Native launch ticket works across iCloud Private Relay IP transition while rejecting tampered/expired tickets
+        lt = mint_native_launch_ticket(hs, ip="2401:d800:7b08::1", now_ms=50_000)
+        self.assertTrue(verify_native_launch_ticket(hs, lt, ip="2a09:bac2:d35a::3", now_ms=60_000))
+        self.assertFalse(verify_native_launch_ticket(hs, lt + "0", ip="2a09:bac2:d35a::3", now_ms=60_000))
+        self.assertFalse(verify_native_launch_ticket(hs, lt, ip="2a09:bac2:d35a::3", now_ms=50_000 + 20 * 60 * 1000))
 
         # Browser auth_metadata request does NOT mint elx_k / elx_app, whereas native Element X SDK DOES
         browser_hdrs = {
