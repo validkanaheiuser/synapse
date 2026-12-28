@@ -237,6 +237,11 @@ def add_file_headers(
 
 def _add_cache_headers(request: Request) -> None:
     """Adds the appropriate cache headers to the response"""
+    if getattr(request, "_staff_media_no_store", False):
+        request.setHeader(
+            b"Cache-Control", b"private, no-store, no-cache, max-age=0"
+        )
+        return
 
     # Cache on the client for at least a day.
     #

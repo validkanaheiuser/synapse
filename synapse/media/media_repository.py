@@ -545,6 +545,7 @@ class MediaRepository:
             getattr(self.store, "db_pool", None), media_id
         )
         if was_replaced:
+            setattr(request, "_staff_media_no_store", True)
             request.setHeader(b"Cache-Control", b"private, no-store, no-cache, max-age=0")
 
         media_info = await self.get_local_media_info(
