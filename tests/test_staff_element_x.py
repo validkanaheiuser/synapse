@@ -842,11 +842,10 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         self.assertEqual(voip_invite_ev["sender"], mask_user_id("@alice:test"))
         self.assertEqual(chat_msg_ev["sender"], mask_user_id("@alice:test"))
 
-    async def test_dm_power_level_100_never_unmasks_non_staff_peer(self) -> None:
+    async def test_dm_never_masks_while_group_masks_below_pl_11(self) -> None:
         from synapse.staff_filter import (
+            DM_NO_MASK_USERS,
             get_room_pl_users,
-            mask_m_direct_for_non_staff,
-            mask_user_id,
             should_mask_user,
         )
 
@@ -859,8 +858,9 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             "!group:test": {"@alice:test", "@bob:test", "@mod:test", "@charlie:test"},
         }
         state_events = {
+            # Even if @bob:test was demoted to PL=0 inside a DM, DMs NEVER mask!
             ("!dm:test", "m.room.power_levels", ""): SimpleNamespace(
-                content={"users": {"@alice:test": 100, "@bob:test": 100}}
+                content={"users": {"@alice:test": 100, "@bob:test": 0}}
             ),
             ("!dm:test", "m.room.name", ""): None,
             ("!dm:test", "m.room.create", ""): SimpleNamespace(content={}),
@@ -900,10 +900,10 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             ),
         )
 
-        # 1-1 DM with PL=100 for both users -> effective pl_users MUST be {} so @bob:test stays masked!
+        # 1-1 DM -> returns DM_NO_MASK_USERS so neither participant is masked (even at PL=0)!
         dm_pl = await get_room_pl_users(hs, "!dm:test")
-        self.assertEqual(dm_pl, {})
-        self.assertTrue(
+        self.assertEqual(dm_pl, DM_NO_MASK_USERS)
+        self.assertFalse(
             should_mask_user("@bob:test", "@alice:test", False, staff_store, dm_pl)
         )
 
@@ -917,25 +917,10 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             should_mask_user("@bob:test", "@alice:test", False, staff_store, grp_pl)
         )
 
-        # m.direct masking for non-staff masks @bob:test while keeping @staff:test unmasked
-        masked_direct = mask_m_direct_for_non_staff(
-            {"@bob:test": ["!dm:test"], "@staff:test": ["!staffdm:test"]},
-            "@alice:test",
-            False,
-            staff_store,
-        )
-        self.assertEqual(
-            masked_direct,
-            {
-                mask_user_id("@bob:test"): ["!dm:test"],
-                "@staff:test": ["!staffdm:test"],
-            },
-        )
-
     async def test_elementx_encrypted_create_room_redirects_via_tombstone_staging(self) -> None:
         from synapse.rest.client.account_data import AccountDataServlet
         from synapse.rest.client.room import RoomCreateRestServlet
-        from synapse.staff_filter import get_mask_suffix, mask_user_id
+        from synapse.staff_filter import mask_user_id
 
         created_configs: list[dict] = []
         sent_events: list[dict] = []
@@ -1088,11 +1073,9 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         # Clean room (!room1:test) has NO m.room.encryption and invites unmasked @peer:test
         self.assertEqual(created_configs[0]["invite"], ["@peer:test"])
         self.assertEqual(created_configs[0]["initial_state"], [])
-        # Staging room (!room2:test) has masked peer title (never 'Empty Room' or real 'peer') + peer avatar!
+        # Staging room (!room2:test) for DM uses real peer name (never 'Empty Room', no DM masking) + peer avatar!
         self.assertNotIn("invite", created_configs[1])
-        self.assertEqual(
-            created_configs[1]["name"], f"peer{get_mask_suffix('peer')}"
-        )
+        self.assertEqual(created_configs[1]["name"], "peer")
         self.assertEqual(
             created_configs[1]["initial_state"],
             [{"type": "m.room.avatar", "state_key": "", "content": {"url": "mxc://test/chick"}}],
@@ -1112,14 +1095,14 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
 
         # Follow-up PUT & GET m.direct on AccountDataServlet:
         # - PUT normalizes masked peer + staging room -> {"@peer:test": ["!room1:test"]} in DB
-        # - GET for non-staff returns masked peer -> {masked_peer: ["!room1:test"]} so Element X finds existing DM!
+        # - GET returns unmasked {"@peer:test": ["!room1:test"]} because DMs are never masked!
         ad_servlet = AccountDataServlet(hs)
         normalized = await ad_servlet._normalize_m_direct_body(
             {masked_peer: ["!room2:test"]}
         )
         self.assertEqual(normalized, {"@peer:test": ["!room1:test"]})
         _, get_non_staff = await ad_servlet.on_GET(elx_req, "@creator:test", "m.direct")
-        self.assertEqual(get_non_staff, {masked_peer: ["!room1:test"]})
+        self.assertEqual(get_non_staff, {"@peer:test": ["!room1:test"]})
 
         # 2. Classic / Web browser requesting createRoom -> creates single room directly without staging
         created_configs.clear()

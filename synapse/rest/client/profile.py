@@ -64,6 +64,29 @@ def _read_propagate(hs: "HomeServer", request: SynapseRequest) -> bool:
     return propagate
 
 
+async def _shares_dm_with_requester(
+    hs: "HomeServer", requester_mxid: str | None, target_mxid: str
+) -> bool:
+    """Return True if requester and target share an active 1-1 DM in m.direct."""
+    if not requester_mxid or not target_mxid or requester_mxid == target_mxid:
+        return False
+    try:
+        main_store = hs.get_datastores().main
+        req_direct = await main_store.get_global_account_data_by_type_for_user(
+            requester_mxid, "m.direct"
+        )
+        if isinstance(req_direct, dict) and req_direct.get(target_mxid):
+            return True
+        tgt_direct = await main_store.get_global_account_data_by_type_for_user(
+            target_mxid, "m.direct"
+        )
+        if isinstance(tgt_direct, dict) and tgt_direct.get(requester_mxid):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class ProfileRestServlet(RestServlet):
     PATTERNS = client_patterns("/profile/(?P<user_id>[^/]*)", v1=True)
     CATEGORY = "Event sending requests"
@@ -106,7 +129,13 @@ class ProfileRestServlet(RestServlet):
         if not is_staff and isinstance(ret, dict):
             staff_store = getattr(self.hs, "_staff_store", None)
             self_mxid = requester_user.to_string() if requester_user else None
-            if should_mask_user(user_id, self_mxid, is_staff, staff_store, None):
+            in_dm = (
+                orig_user_id == user_id
+                and await _shares_dm_with_requester(self.hs, self_mxid, user_id)
+            )
+            if not in_dm and should_mask_user(
+                user_id, self_mxid, is_staff, staff_store, None
+            ):
                 dn = ret.get("displayname")
                 if user_id.startswith("@") and ":" in user_id:
                     lp = user_id[1:].split(":", 1)[0]
@@ -190,7 +219,13 @@ class ProfileFieldRestServlet(RestServlet):
             if not is_staff:
                 staff_store = getattr(self.hs, "_staff_store", None)
                 self_mxid = requester_user.to_string() if requester_user else None
-                if should_mask_user(user_id, self_mxid, is_staff, staff_store, None):
+                in_dm = (
+                    orig_user_id == user_id
+                    and await _shares_dm_with_requester(self.hs, self_mxid, user_id)
+                )
+                if not in_dm and should_mask_user(
+                    user_id, self_mxid, is_staff, staff_store, None
+                ):
                     lp = user_id[1:].split(":", 1)[0] if (user_id.startswith("@") and ":" in user_id) else ""
                     sfx = get_mask_suffix(lp)
                     if field_value is None or field_value == "" or field_value == lp:

@@ -328,9 +328,12 @@ async def filter_and_relocate_timeline_for_non_staff(
 
 _MASK_SALT = "elm_random_user_salt_v1"
 # Members at or above this room power level keep their real username for
-# non-staff viewers; below it the localpart is masked. Kept equal to the
-# member-list visibility threshold in get_visible_member_ids.
+# non-staff viewers in group rooms; below it the localpart is masked.
+# Kept equal to the member-list visibility threshold in get_visible_member_ids.
 MASK_POWER_THRESHOLD = 11
+DM_NO_MASK_SENTINEL = "__dm_no_mask__"
+DM_NO_MASK_USERS = {DM_NO_MASK_SENTINEL: 100}
+_DIRECT_INVITE_ROOM_CACHE: set[str] = set()
 
 
 def get_mask_suffix(localpart: str) -> str:
@@ -398,6 +401,8 @@ def should_mask_user(
         except Exception:
             pass
     if room_pl_users is not None and isinstance(room_pl_users, dict):
+        if room_pl_users.get(DM_NO_MASK_SENTINEL):
+            return False
         pl = room_pl_users.get(target_user)
         if pl is not None:
             try:
@@ -633,29 +638,22 @@ def mask_m_direct_for_non_staff(
 async def get_room_pl_users(hs: "HomeServer", room_id: str) -> dict:
     """Return effective power-level user map for username masking.
 
-    In 1-1 direct-message rooms (`is_group_room == False`), Matrix's
-    `trusted_private_chat` preset automatically grants both participants PL=100.
-    That default DM power level MUST NOT exempt a non-staff customer from
-    username masking when two non-staff users DM each other — otherwise tapping
-    a masked member in a group room to start a DM immediately reveals their
-    real username! (Staff users are already exempted in `should_mask_user` via
-    `staff_store.is_staff_user`.)
+    Username masking applies ONLY to group rooms (`is_group_room == True`).
+    In 1-1 direct-message rooms (`is_group_room == False`), returns
+    `DM_NO_MASK_USERS` so neither participant is masked inside a DM (even when
+    a customer's power level in a Staff DM is demoted to 0 for pin protection).
     """
     try:
+        if not await is_group_room(hs, room_id):
+            return DM_NO_MASK_USERS
         storage_controllers = getattr(hs, "get_storage_controllers", None)
         if not storage_controllers:
             return {}
         pl_event = await storage_controllers().state.get_current_state_event(
             room_id, "m.room.power_levels", ""
         )
-        if not pl_event or not pl_event.content:
-            return {}
-        pl_users = pl_event.content.get("users") or {}
-        if not pl_users:
-            return {}
-        if not await is_group_room(hs, room_id):
-            return {}
-        return pl_users
+        if pl_event and pl_event.content:
+            return pl_event.content.get("users") or {}
     except Exception:
         pass
     return {}
@@ -822,6 +820,9 @@ async def is_group_room(hs: "HomeServer", room_id: str, user_id: Optional[str] =
             except Exception:
                 pass
 
+        if room_id in _DIRECT_INVITE_ROOM_CACHE:
+            return False
+
         # Check room_memberships for invite events with is_direct
         try:
             def _check_invites(txn):
@@ -846,6 +847,9 @@ async def is_group_room(hs: "HomeServer", room_id: str, user_id: Optional[str] =
                 "staff_check_is_direct_invite", _check_invites
             )
             if has_direct_invite:
+                if len(_DIRECT_INVITE_ROOM_CACHE) > 8192:
+                    _DIRECT_INVITE_ROOM_CACHE.clear()
+                _DIRECT_INVITE_ROOM_CACHE.add(room_id)
                 return False
         except Exception:
             pass

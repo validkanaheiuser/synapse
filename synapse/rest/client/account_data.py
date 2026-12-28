@@ -27,11 +27,7 @@ from synapse.api.errors import AuthError, Codes, NotFoundError, SynapseError
 from synapse.http.server import HttpServer
 from synapse.http.servlet import RestServlet, parse_json_object_from_request
 from synapse.http.site import SynapseRequest
-from synapse.staff_filter import (
-    has_staff_header,
-    mask_m_direct_for_non_staff,
-    unmask_user_id,
-)
+from synapse.staff_filter import unmask_user_id
 from synapse.types import JsonDict, JsonMapping, RoomID
 
 from ._base import client_patterns
@@ -163,16 +159,6 @@ class AccountDataServlet(RestServlet):
         # return a 404 if the content for an account data type is an empty dict.
         if self._hs.config.experimental.msc3391_enabled and account_data == {}:
             raise NotFoundError("Account data not found")
-
-        if (
-            account_data_type == "m.direct"
-            and isinstance(account_data, dict)
-            and not has_staff_header(request)
-        ):
-            staff_store = getattr(self._hs, "_staff_store", None)
-            account_data = mask_m_direct_for_non_staff(
-                account_data, user_id, False, staff_store
-            )
 
         return 200, account_data
 

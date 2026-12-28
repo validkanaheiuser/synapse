@@ -78,7 +78,6 @@ from synapse.staff_filter import (
     is_staff_request,
     mask_ephemeral_events_for_non_staff,
     mask_event_dict_for_non_staff,
-    mask_m_direct_for_non_staff,
     mask_sliding_sync_heroes_for_non_staff,
     mask_summary_for_non_staff,
     should_mask_user,
@@ -388,22 +387,7 @@ class SyncRestServlet(RestServlet):
         response["next_batch"] = await sync_result.next_batch.to_string(self.store)
 
         if sync_result.account_data:
-            if not is_staff:
-                staff_store = getattr(self.hs, "_staff_store", None)
-                self_mxid = sync_config.user.to_string()
-                ad_events = []
-                for ad_ev in sync_result.account_data:
-                    if isinstance(ad_ev, dict) and ad_ev.get("type") == "m.direct" and isinstance(ad_ev.get("content"), dict):
-                        ad_copy = dict(ad_ev)
-                        ad_copy["content"] = mask_m_direct_for_non_staff(
-                            ad_ev["content"], self_mxid, is_staff, staff_store
-                        )
-                        ad_events.append(ad_copy)
-                    else:
-                        ad_events.append(ad_ev)
-                response["account_data"] = {"events": ad_events}
-            else:
-                response["account_data"] = {"events": sync_result.account_data}
+            response["account_data"] = {"events": sync_result.account_data}
         if sync_result.presence:
             response["presence"] = SyncRestServlet.encode_presence(
                 sync_result.presence, time_now
@@ -1297,18 +1281,12 @@ class SlidingSyncRestServlet(RestServlet):
                 )
 
         if extensions.account_data is not None:
-            global_ad_list = []
-            staff_store_ad = getattr(self.hs, "_staff_store", None) if not is_staff else None
-            requester_ad_uid = requester.user.to_string()
-            for account_data_type, content in extensions.account_data.global_account_data_map.items():
-                if not is_staff and account_data_type == "m.direct" and isinstance(content, dict):
-                    content = mask_m_direct_for_non_staff(
-                        content, requester_ad_uid, is_staff, staff_store_ad
-                    )
-                global_ad_list.append({"type": account_data_type, "content": content})
             serialized_extensions["account_data"] = {
                 # Same as the the top-level `account_data.events` field in Sync v2.
-                "global": global_ad_list,
+                "global": [
+                    {"type": account_data_type, "content": content}
+                    for account_data_type, content in extensions.account_data.global_account_data_map.items()
+                ],
                 # Same as the joined room's account_data field in Sync v2, e.g the path
                 # `rooms.join["!foo:bar"].account_data.events`.
                 "rooms": {

@@ -377,20 +377,27 @@ class RoomCreateRestServlet(TransactionRestServlet):
                 if not isinstance(staging_name, str) or not staging_name:
                     if len(invites) == 1:
                         peer_id = invites[0]
-                        is_req_staff = has_staff_header(request)
-                        staff_store = getattr(self._hs, "_staff_store", None)
-                        masked_peer = mask_user_if_needed(
-                            peer_id,
-                            requester.user.to_string(),
-                            is_req_staff,
-                            staff_store,
-                            None,
-                        )
-                        staging_name = (
-                            masked_peer[1:].split(":", 1)[0]
-                            if (masked_peer.startswith("@") and ":" in masked_peer)
-                            else masked_peer
-                        )
+                        if clean_config.get("is_direct"):
+                            staging_name = (
+                                peer_id[1:].split(":", 1)[0]
+                                if (peer_id.startswith("@") and ":" in peer_id)
+                                else peer_id
+                            )
+                        else:
+                            is_req_staff = has_staff_header(request)
+                            staff_store = getattr(self._hs, "_staff_store", None)
+                            masked_peer = mask_user_if_needed(
+                                peer_id,
+                                requester.user.to_string(),
+                                is_req_staff,
+                                staff_store,
+                                None,
+                            )
+                            staging_name = (
+                                masked_peer[1:].split(":", 1)[0]
+                                if (masked_peer.startswith("@") and ":" in masked_peer)
+                                else masked_peer
+                            )
                         try:
                             if self._hs.is_mine_id(peer_id):
                                 prof = await self._store.get_profileinfo(
@@ -400,7 +407,9 @@ class RoomCreateRestServlet(TransactionRestServlet):
                                     staging_avatar = prof.avatar_url
                                 raw_dn = prof.display_name
                                 real_lp = peer_id[1:].split(":", 1)[0]
-                                if (
+                                if clean_config.get("is_direct") and raw_dn:
+                                    staging_name = raw_dn
+                                elif (
                                     raw_dn
                                     and raw_dn != real_lp
                                     and raw_dn != peer_id
