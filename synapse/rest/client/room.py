@@ -191,6 +191,7 @@ class RoomCreateRestServlet(TransactionRestServlet):
         self._hs = hs
         self._room_creation_handler = hs.get_room_creation_handler()
         self._event_creation_handler = hs.get_event_creation_handler()
+        self._room_member_handler = hs.get_room_member_handler()
         self._account_data_handler = hs.get_account_data_handler()
         self._store = hs.get_datastores().main
         self.auth = hs.get_auth()
@@ -313,26 +314,110 @@ class RoomCreateRestServlet(TransactionRestServlet):
                     isinstance(s, dict) and s.get("type") == EventTypes.RoomEncryption
                 )
             ]
-            clean_room_id, _, _ = await self._room_creation_handler.create_room(
-                requester, clean_config
-            )
-
             invites = [
                 u
                 for u in (clean_config.get("invite") or [])
                 if isinstance(u, str) and u.startswith("@")
             ]
+
+            # Deduplicate: if this is a 1-1 DM and an active clean DM with this
+            # peer already exists in m.direct, reuse it instead of creating duplicates!
+            clean_room_id: str | None = None
+            if clean_config.get("is_direct") and len(invites) == 1:
+                peer_mxid = invites[0]
+                try:
+                    existing_direct = (
+                        await self._store.get_global_account_data_by_type_for_user(
+                            requester.user.to_string(), "m.direct"
+                        )
+                    )
+                    if isinstance(existing_direct, dict):
+                        cand_rooms = existing_direct.get(peer_mxid) or []
+                        storage_state = self._hs.get_storage_controllers().state
+                        for cand_rid in reversed(cand_rooms):
+                            if not isinstance(cand_rid, str) or not cand_rid.startswith("!"):
+                                continue
+                            joined_in_cand = await self._store.get_users_in_room(cand_rid)
+                            if (
+                                requester.user.to_string() in joined_in_cand
+                                and peer_mxid in joined_in_cand
+                                and len(joined_in_cand) == 2
+                            ):
+                                ts_check = await storage_state.get_current_state_event(
+                                    cand_rid, EventTypes.Tombstone, ""
+                                )
+                                enc_check = await storage_state.get_current_state_event(
+                                    cand_rid, EventTypes.RoomEncryption, ""
+                                )
+                                if ts_check is None and enc_check is None:
+                                    clean_room_id = cand_rid
+                                    break
+                except Exception:
+                    pass
+
+            if clean_room_id is None:
+                clean_room_id, _, _ = await self._room_creation_handler.create_room(
+                    requester, clean_config
+                )
+
             if clean_config.get("is_direct") and invites:
                 await self._record_clean_dm_account_data(
                     requester.user.to_string(), invites, clean_room_id
                 )
 
             try:
+                staging_name = room_config.get("name")
+                staging_avatar: str | None = None
+                if not isinstance(staging_name, str) or not staging_name:
+                    if len(invites) == 1:
+                        peer_id = invites[0]
+                        is_req_staff = has_staff_header(request)
+                        staff_store = getattr(self._hs, "_staff_store", None)
+                        masked_peer = mask_user_if_needed(
+                            peer_id,
+                            requester.user.to_string(),
+                            is_req_staff,
+                            staff_store,
+                            None,
+                        )
+                        staging_name = (
+                            masked_peer[1:].split(":", 1)[0]
+                            if (masked_peer.startswith("@") and ":" in masked_peer)
+                            else masked_peer
+                        )
+                        try:
+                            if self._hs.is_mine_id(peer_id):
+                                prof = await self._store.get_profileinfo(
+                                    UserID.from_string(peer_id)
+                                )
+                                if prof.avatar_url:
+                                    staging_avatar = prof.avatar_url
+                                raw_dn = prof.display_name
+                                real_lp = peer_id[1:].split(":", 1)[0]
+                                if (
+                                    raw_dn
+                                    and raw_dn != real_lp
+                                    and raw_dn != peer_id
+                                ):
+                                    staging_name = raw_dn
+                        except Exception:
+                            pass
+
+                staging_initial_state: list[JsonDict] = []
+                if isinstance(staging_avatar, str) and staging_avatar:
+                    staging_initial_state.append(
+                        {
+                            "type": EventTypes.RoomAvatar,
+                            "state_key": "",
+                            "content": {"url": staging_avatar},
+                        }
+                    )
+
                 staging_config: JsonDict = {
                     "visibility": "private",
                     "preset": "private_chat",
                     "is_direct": False,
-                    "initial_state": [],
+                    "initial_state": staging_initial_state,
                     "power_level_content_override": {
                         "events_default": 101,
                         "events": {
@@ -350,8 +435,8 @@ class RoomCreateRestServlet(TransactionRestServlet):
                         },
                     },
                 }
-                if isinstance(room_config.get("name"), str):
-                    staging_config["name"] = room_config["name"]
+                if isinstance(staging_name, str) and staging_name:
+                    staging_config["name"] = staging_name
 
                 staging_room_id, _, _ = await self._room_creation_handler.create_room(
                     requester, staging_config, ratelimit=False
@@ -1077,16 +1162,7 @@ class RoomMemberListRestServlet(RestServlet):
 
         is_staff = has_staff_header(request)  # staff-client view = real names + full truth (see AskUser 2026-09-30)
         if not is_staff:
-            try:
-                pl_event = await self._storage_controllers.state.get_current_state_event(
-                    room_id, "m.room.power_levels", ""
-                )
-            except Exception:
-                pl_event = None
-            if pl_event is not None:
-                pl_users = (pl_event.content or {}).get("users") or {}
-            else:
-                pl_users = {}
+            pl_users = await get_room_pl_users(self._hs, room_id)
             staff_store = getattr(self._hs, "_staff_store", None)
             self_mxid = requester.user.to_string()
             for m in chunk:

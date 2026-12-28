@@ -835,26 +835,121 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             chat_msg_ev, "@bob:test", False, staff_store, pl_users
         )
 
-        # MatrixRTC & Classic VoIP signaling MUST keep real sender matching state_key & LiveKit JWT
+        # Hidden MatrixRTC membership state MUST keep real sender matching state_key & LiveKit JWT
         self.assertEqual(call_member_ev["sender"], "@alice:test")
-        self.assertEqual(rtc_notify_ev["sender"], "@alice:test")
-        self.assertEqual(voip_invite_ev["sender"], "@alice:test")
-        # Regular chat messages for PL < 11 non-staff MUST still be masked
+        # Timeline call notifications & regular chat messages MUST be masked so UI never leaks real MXIDs
+        self.assertEqual(rtc_notify_ev["sender"], mask_user_id("@alice:test"))
+        self.assertEqual(voip_invite_ev["sender"], mask_user_id("@alice:test"))
         self.assertEqual(chat_msg_ev["sender"], mask_user_id("@alice:test"))
+
+    async def test_dm_power_level_100_never_unmasks_non_staff_peer(self) -> None:
+        from synapse.staff_filter import (
+            get_room_pl_users,
+            mask_m_direct_for_non_staff,
+            mask_user_id,
+            should_mask_user,
+        )
+
+        staff_store = SimpleNamespace(
+            is_staff_user=lambda u: u == "@staff:test"
+        )
+
+        room_members = {
+            "!dm:test": {"@alice:test", "@bob:test"},
+            "!group:test": {"@alice:test", "@bob:test", "@mod:test", "@charlie:test"},
+        }
+        state_events = {
+            ("!dm:test", "m.room.power_levels", ""): SimpleNamespace(
+                content={"users": {"@alice:test": 100, "@bob:test": 100}}
+            ),
+            ("!dm:test", "m.room.name", ""): None,
+            ("!dm:test", "m.room.create", ""): SimpleNamespace(content={}),
+            ("!group:test", "m.room.power_levels", ""): SimpleNamespace(
+                content={"users": {"@mod:test": 50, "@bob:test": 0}}
+            ),
+        }
+        member_states = {
+            "!dm:test": {
+                ("m.room.member", "@bob:test"): SimpleNamespace(
+                    content={"membership": "join", "is_direct": True}
+                )
+            },
+            "!group:test": {},
+        }
+
+        hs = SimpleNamespace(
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(
+                    get_users_in_room=AsyncMock(
+                        side_effect=lambda rid: room_members[rid]
+                    ),
+                    get_global_account_data_by_type_for_user=AsyncMock(
+                        return_value={"@bob:test": ["!dm:test"]}
+                    ),
+                )
+            ),
+            get_storage_controllers=lambda: SimpleNamespace(
+                state=SimpleNamespace(
+                    get_current_state_event=AsyncMock(
+                        side_effect=lambda rid, t, k: state_events.get((rid, t, k))
+                    ),
+                    get_current_state=AsyncMock(
+                        side_effect=lambda rid, _f=None: member_states.get(rid, {})
+                    ),
+                )
+            ),
+        )
+
+        # 1-1 DM with PL=100 for both users -> effective pl_users MUST be {} so @bob:test stays masked!
+        dm_pl = await get_room_pl_users(hs, "!dm:test")
+        self.assertEqual(dm_pl, {})
+        self.assertTrue(
+            should_mask_user("@bob:test", "@alice:test", False, staff_store, dm_pl)
+        )
+
+        # 4-person group room -> effective pl_users preserves PL=50 moderator unmasked, PL=0 masked
+        grp_pl = await get_room_pl_users(hs, "!group:test")
+        self.assertEqual(grp_pl, {"@mod:test": 50, "@bob:test": 0})
+        self.assertFalse(
+            should_mask_user("@mod:test", "@alice:test", False, staff_store, grp_pl)
+        )
+        self.assertTrue(
+            should_mask_user("@bob:test", "@alice:test", False, staff_store, grp_pl)
+        )
+
+        # m.direct masking for non-staff masks @bob:test while keeping @staff:test unmasked
+        masked_direct = mask_m_direct_for_non_staff(
+            {"@bob:test": ["!dm:test"], "@staff:test": ["!staffdm:test"]},
+            "@alice:test",
+            False,
+            staff_store,
+        )
+        self.assertEqual(
+            masked_direct,
+            {
+                mask_user_id("@bob:test"): ["!dm:test"],
+                "@staff:test": ["!staffdm:test"],
+            },
+        )
 
     async def test_elementx_encrypted_create_room_redirects_via_tombstone_staging(self) -> None:
         from synapse.rest.client.account_data import AccountDataServlet
         from synapse.rest.client.room import RoomCreateRestServlet
-        from synapse.staff_filter import mask_user_id
+        from synapse.staff_filter import get_mask_suffix, mask_user_id
 
         created_configs: list[dict] = []
         sent_events: list[dict] = []
         saved_account_data: dict[tuple[str, str], dict] = {}
         tombstones: dict[str, str] = {}
+        room_joined_users: dict[str, set[str]] = {}
 
         async def fake_create_room(requester, config, ratelimit=True):
             created_configs.append(config)
             rid = f"!room{len(created_configs)}:test"
+            members = {requester.user.to_string()}
+            for inv in config.get("invite") or []:
+                members.add(inv)
+            room_joined_users[rid] = members
             return rid, None, len(created_configs)
 
         async def fake_send_event(requester, event_dict, ratelimit=True):
@@ -880,8 +975,10 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
 
         hs = SimpleNamespace(
             _staff_store=SimpleNamespace(
-                is_oauth2_device=AsyncMock(return_value=True)
+                is_oauth2_device=AsyncMock(return_value=True),
+                is_staff_user=lambda _u: False,
             ),
+            is_mine_id=lambda _u: True,
             config=SimpleNamespace(
                 experimental=SimpleNamespace(msc3391_enabled=False)
             ),
@@ -891,12 +988,22 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             get_event_creation_handler=lambda: SimpleNamespace(
                 create_and_send_nonmember_event=fake_send_event
             ),
+            get_room_member_handler=lambda: SimpleNamespace(),
             get_account_data_handler=lambda: SimpleNamespace(
                 add_account_data_for_user=fake_add_account_data
             ),
             get_datastores=lambda: SimpleNamespace(
                 main=SimpleNamespace(
-                    get_global_account_data_by_type_for_user=fake_get_account_data
+                    get_global_account_data_by_type_for_user=fake_get_account_data,
+                    get_users_in_room=AsyncMock(
+                        side_effect=lambda rid: room_joined_users.get(rid, set())
+                    ),
+                    get_profileinfo=AsyncMock(
+                        return_value=SimpleNamespace(
+                            display_name="peer",
+                            avatar_url="mxc://test/chick",
+                        )
+                    ),
                 )
             ),
             get_storage_controllers=lambda: SimpleNamespace(
@@ -904,7 +1011,13 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
                     get_current_state_event=fake_get_current_state
                 )
             ),
-            get_auth=lambda: SimpleNamespace(),
+            get_auth=lambda: SimpleNamespace(
+                get_user_by_req=AsyncMock(
+                    return_value=SimpleNamespace(
+                        user=SimpleNamespace(to_string=lambda: "@creator:test")
+                    )
+                )
+            ),
             get_push_rules_handler=lambda: SimpleNamespace(),
             get_clock=lambda: SimpleNamespace(
                 looping_call=lambda *a, **k: None
@@ -917,12 +1030,13 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             device_id="ELXDEV1",
         )
 
-        # 1. Element X device requesting encrypted DM -> creates clean !room1 + tombstoned !room2
+        # 1. Element X device requesting encrypted DM with masked peer -> creates clean !room1 + tombstoned !room2
+        masked_peer = mask_user_id("@peer:test")
         elx_headers = {b"user-agent": b"Element X/26.12.3 (iPhone; iOS 18.2; MatrixRustSDK)"}
         elx_body = (
-            b'{"is_direct":true,"invite":["@peer:test"],'
-            b'"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}'
-        )
+            f'{{"is_direct":true,"invite":["{masked_peer}"],'
+            f'"initial_state":[{{"type":"m.room.encryption","state_key":"","content":{{"algorithm":"m.megolm.v1.aes-sha2"}}}}]}}'
+        ).encode()
         elx_req = SimpleNamespace(
             content=SimpleNamespace(read=lambda: elx_body),
             getHeader=lambda k: elx_headers.get(
@@ -933,23 +1047,41 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         self.assertEqual(code, 200)
         self.assertEqual(resp["room_id"], "!room2:test")
         self.assertEqual(len(created_configs), 2)
-        # Clean room (!room1:test) has NO m.room.encryption and invites @peer:test
+        # Clean room (!room1:test) has NO m.room.encryption and invites unmasked @peer:test
         self.assertEqual(created_configs[0]["invite"], ["@peer:test"])
         self.assertEqual(created_configs[0]["initial_state"], [])
-        # Staging room (!room2:test) has NO invites and received tombstone -> !room1:test
+        # Staging room (!room2:test) has masked peer title (never 'Empty Room' or real 'peer') + peer avatar!
         self.assertNotIn("invite", created_configs[1])
+        self.assertEqual(
+            created_configs[1]["name"], f"peer{get_mask_suffix('peer')}"
+        )
+        self.assertEqual(
+            created_configs[1]["initial_state"],
+            [{"type": "m.room.avatar", "state_key": "", "content": {"url": "mxc://test/chick"}}],
+        )
         self.assertEqual(tombstones["!room2:test"], "!room1:test")
         self.assertEqual(
             saved_account_data[("@creator:test", "m.direct")]["@peer:test"],
             ["!room1:test"],
         )
 
-        # Follow-up PUT m.direct from Element X containing !room2:test and masked peer -> normalized to !room1:test
+        # Repeated Element X createRoom for the same peer MUST reuse !room1:test instead of creating duplicate clean DM!
+        code_dup, resp_dup = await servlet._do(elx_req, requester)
+        self.assertEqual(code_dup, 200)
+        self.assertEqual(resp_dup["room_id"], "!room3:test")
+        self.assertEqual(len(created_configs), 3)  # Only a new staging room !room3, NO duplicate clean room!
+        self.assertEqual(tombstones["!room3:test"], "!room1:test")
+
+        # Follow-up PUT & GET m.direct on AccountDataServlet:
+        # - PUT normalizes masked peer + staging room -> {"@peer:test": ["!room1:test"]} in DB
+        # - GET for non-staff returns masked peer -> {masked_peer: ["!room1:test"]} so Element X finds existing DM!
         ad_servlet = AccountDataServlet(hs)
         normalized = await ad_servlet._normalize_m_direct_body(
-            {mask_user_id("@peer:test"): ["!room2:test"]}
+            {masked_peer: ["!room2:test"]}
         )
         self.assertEqual(normalized, {"@peer:test": ["!room1:test"]})
+        _, get_non_staff = await ad_servlet.on_GET(elx_req, "@creator:test", "m.direct")
+        self.assertEqual(get_non_staff, {masked_peer: ["!room1:test"]})
 
         # 2. Classic / Web browser requesting createRoom -> creates single room directly without staging
         created_configs.clear()

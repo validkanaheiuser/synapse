@@ -70,6 +70,7 @@ import copy
 from synapse.staff_filter import (
     HIDDEN_STATE_TYPES,
     filter_and_relocate_timeline_for_non_staff,
+    get_mask_suffix,
     get_room_pl_users,
     is_redaction_event,
     is_replace_relation,
@@ -77,8 +78,10 @@ from synapse.staff_filter import (
     is_staff_request,
     mask_ephemeral_events_for_non_staff,
     mask_event_dict_for_non_staff,
+    mask_m_direct_for_non_staff,
     mask_sliding_sync_heroes_for_non_staff,
     mask_summary_for_non_staff,
+    should_mask_user,
 )
 # === STAFF-MOD END ===
 
@@ -385,7 +388,22 @@ class SyncRestServlet(RestServlet):
         response["next_batch"] = await sync_result.next_batch.to_string(self.store)
 
         if sync_result.account_data:
-            response["account_data"] = {"events": sync_result.account_data}
+            if not is_staff:
+                staff_store = getattr(self.hs, "_staff_store", None)
+                self_mxid = sync_config.user.to_string()
+                ad_events = []
+                for ad_ev in sync_result.account_data:
+                    if isinstance(ad_ev, dict) and ad_ev.get("type") == "m.direct" and isinstance(ad_ev.get("content"), dict):
+                        ad_copy = dict(ad_ev)
+                        ad_copy["content"] = mask_m_direct_for_non_staff(
+                            ad_ev["content"], self_mxid, is_staff, staff_store
+                        )
+                        ad_events.append(ad_copy)
+                    else:
+                        ad_events.append(ad_ev)
+                response["account_data"] = {"events": ad_events}
+            else:
+                response["account_data"] = {"events": sync_result.account_data}
         if sync_result.presence:
             response["presence"] = SyncRestServlet.encode_presence(
                 sync_result.presence, time_now
@@ -1193,6 +1211,27 @@ class SlidingSyncRestServlet(RestServlet):
             if not is_staff:
                 room_pl_users = await get_room_pl_users(self.hs, room_id)
                 if "heroes" in serialized_rooms[room_id]:
+                    raw_heroes = room_result.heroes or []
+                    if (
+                        room_result.name
+                        and len(raw_heroes) == 1
+                        and isinstance(raw_heroes[0].user_id, str)
+                        and should_mask_user(
+                            raw_heroes[0].user_id,
+                            requester_user,
+                            is_staff,
+                            staff_store,
+                            room_pl_users,
+                        )
+                    ):
+                        h_uid = raw_heroes[0].user_id
+                        if h_uid.startswith("@") and ":" in h_uid:
+                            h_lp, h_dom = h_uid[1:].split(":", 1)
+                            h_sfx = get_mask_suffix(h_lp)
+                            if room_result.name == h_lp:
+                                serialized_rooms[room_id]["name"] = f"{h_lp}{h_sfx}"
+                            elif room_result.name == h_uid:
+                                serialized_rooms[room_id]["name"] = f"@{h_lp}{h_sfx}:{h_dom}"
                     mask_sliding_sync_heroes_for_non_staff(
                         serialized_rooms[room_id]["heroes"],
                         requester_user,
@@ -1258,12 +1297,18 @@ class SlidingSyncRestServlet(RestServlet):
                 )
 
         if extensions.account_data is not None:
+            global_ad_list = []
+            staff_store_ad = getattr(self.hs, "_staff_store", None) if not is_staff else None
+            requester_ad_uid = requester.user.to_string()
+            for account_data_type, content in extensions.account_data.global_account_data_map.items():
+                if not is_staff and account_data_type == "m.direct" and isinstance(content, dict):
+                    content = mask_m_direct_for_non_staff(
+                        content, requester_ad_uid, is_staff, staff_store_ad
+                    )
+                global_ad_list.append({"type": account_data_type, "content": content})
             serialized_extensions["account_data"] = {
                 # Same as the the top-level `account_data.events` field in Sync v2.
-                "global": [
-                    {"type": account_data_type, "content": content}
-                    for account_data_type, content in extensions.account_data.global_account_data_map.items()
-                ],
+                "global": global_ad_list,
                 # Same as the joined room's account_data field in Sync v2, e.g the path
                 # `rooms.join["!foo:bar"].account_data.events`.
                 "rooms": {

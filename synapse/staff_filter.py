@@ -386,27 +386,18 @@ def mask_user_if_needed(
     return mask_user_id(user_id)
 
 
+# Only hidden MatrixRTC membership state events need raw MXIDs so that
+# event.sender matches MSC3401 state_key (_<mxid>_<device>_m.call) and
+# LiveKit SFU OpenID JWT participant identities.  Timeline call notification
+# events (org.matrix.msc4075.rtc.notification, m.call.invite, etc.) MUST
+# still be masked so chat list previews and incoming call banners never leak
+# real usernames between non-staff users.
 CALL_SIGNALING_EVENT_TYPES = frozenset(
     {
-        # MatrixRTC / Element Call (MSC3401 / MSC4143 / MSC4075)
         "org.matrix.msc3401.call",
         "org.matrix.msc3401.call.member",
         "m.call",
         "m.call.member",
-        "org.matrix.msc4075.rtc.notification",
-        "m.rtc.notification",
-        "org.matrix.msc4075.call.notify",
-        "m.call.notify",
-        # Classic Matrix 1-1 VoIP
-        "m.call.invite",
-        "m.call.candidates",
-        "m.call.answer",
-        "m.call.hangup",
-        "m.call.select_answer",
-        "m.call.negotiate",
-        "m.call.reject",
-        "m.call.sdp_stream_metadata_changed",
-        "m.call.asserted_identity",
     }
 )
 
@@ -461,6 +452,12 @@ def mask_event_dict_for_non_staff(
                 for u, pl in users.items():
                     new_users[mask_user_if_needed(u, requester_user, is_staff, staff_store, room_pl_users)] = pl
                 content["users"] = new_users
+        elif ev_type == "m.room.create":
+            creator = content.get("creator")
+            if isinstance(creator, str) and creator.startswith("@"):
+                content["creator"] = mask_user_if_needed(
+                    creator, requester_user, is_staff, staff_store, room_pl_users
+                )
 
     unsigned = ev.get("unsigned")
     if isinstance(unsigned, dict):
@@ -556,22 +553,75 @@ def mask_sliding_sync_heroes_for_non_staff(
                 lp, domain = uid[1:].split(":", 1)
                 sfx = get_mask_suffix(lp)
                 dn = hero.get("displayname")
-                if dn == lp:
+                if dn == "" or dn == lp:
                     hero["displayname"] = f"{lp}{sfx}"
                 elif dn == uid:
                     hero["displayname"] = f"@{lp}{sfx}:{domain}"
     return heroes
 
 
+def mask_m_direct_for_non_staff(
+    direct_map: dict,
+    requester_user: Optional[str],
+    is_staff: bool,
+    staff_store: Optional[Any],
+) -> dict:
+    """Mask peer MXID keys in `m.direct` account data for non-staff clients so
+    their room-list / user-profile DM lookup matches masked member MXIDs and
+    never leaks real usernames."""
+    if is_staff or not isinstance(direct_map, dict):
+        return direct_map
+    out: Dict[str, Any] = {}
+    for peer_id, room_list in direct_map.items():
+        if isinstance(peer_id, str):
+            masked_peer = mask_user_if_needed(
+                peer_id, requester_user, is_staff, staff_store, None
+            )
+        else:
+            masked_peer = peer_id
+        if (
+            masked_peer in out
+            and isinstance(out[masked_peer], list)
+            and isinstance(room_list, (list, tuple))
+        ):
+            merged = list(out[masked_peer])
+            for rid in room_list:
+                if rid not in merged:
+                    merged.append(rid)
+            out[masked_peer] = merged
+        elif isinstance(room_list, (list, tuple)):
+            out[masked_peer] = list(room_list)
+        else:
+            out[masked_peer] = room_list
+    return out
+
+
 async def get_room_pl_users(hs: "HomeServer", room_id: str) -> dict:
+    """Return effective power-level user map for username masking.
+
+    In 1-1 direct-message rooms (`is_group_room == False`), Matrix's
+    `trusted_private_chat` preset automatically grants both participants PL=100.
+    That default DM power level MUST NOT exempt a non-staff customer from
+    username masking when two non-staff users DM each other — otherwise tapping
+    a masked member in a group room to start a DM immediately reveals their
+    real username! (Staff users are already exempted in `should_mask_user` via
+    `staff_store.is_staff_user`.)
+    """
     try:
         storage_controllers = getattr(hs, "get_storage_controllers", None)
-        if storage_controllers:
-            pl_event = await storage_controllers().state.get_current_state_event(
-                room_id, "m.room.power_levels", ""
-            )
-            if pl_event and pl_event.content:
-                return pl_event.content.get("users") or {}
+        if not storage_controllers:
+            return {}
+        pl_event = await storage_controllers().state.get_current_state_event(
+            room_id, "m.room.power_levels", ""
+        )
+        if not pl_event or not pl_event.content:
+            return {}
+        pl_users = pl_event.content.get("users") or {}
+        if not pl_users:
+            return {}
+        if not await is_group_room(hs, room_id):
+            return {}
+        return pl_users
     except Exception:
         pass
     return {}
@@ -710,6 +760,19 @@ async def is_group_room(hs: "HomeServer", room_id: str, user_id: Optional[str] =
         create_ev = await state_handler.get_current_state_event(room_id, "m.room.create", "")
         if create_ev and bool((create_ev.content or {}).get("is_direct")):
             return False
+
+        # Fast in-memory check on current m.room.member state events for is_direct
+        try:
+            from synapse.types.state import StateFilter
+
+            member_state = await state_handler.get_current_state(
+                room_id, StateFilter.from_types([("m.room.member", None)])
+            )
+            for mev in member_state.values():
+                if bool((mev.content or {}).get("is_direct")):
+                    return False
+        except Exception:
+            pass
 
         # Check m.direct account data
         users_to_check = [user_id] if user_id else list(members)
