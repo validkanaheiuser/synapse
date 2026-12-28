@@ -1,14 +1,22 @@
 #
-# STAFF mod — Pin / Unpin restriction for non-staff users.
+# STAFF mod — Pin / Unpin restriction for customer clients.
 #
 # Enforces two rules so customers on Element X (and Element Classic) cannot
-# pin new messages or unpin the staff's pinned link message:
+# pin new messages or unpin the staff's pinned link message, while still
+# allowing regular (non-allowlisted) accounts operating via the STAFF client
+# (`X-STAFF-Client: 1`) to pin/unpin messages in rooms where Matrix power
+# levels authorize them:
 #
-#   1. `check_event_allowed`: rejects any `m.room.pinned_events` state event
-#      sent by a non-staff user across every worker (403 Forbidden).
+#   1. `check_event_allowed`:
+#      - allows `m.room.pinned_events` from allowlisted staff users;
+#      - allows `m.room.pinned_events` from non-staff accounts using the
+#        STAFF client (`X-STAFF-Client: 1`), except removing a tracked
+#        auto-injected staff DM link (`staff_dm_pinned_links`);
+#      - rejects `m.room.pinned_events` from non-staff customer clients
+#        (403 Forbidden).
 #   2. `on_create_room`:
 #      - strips any `m.room.pinned_events` from `initial_state` if the room
-#        creator is non-staff;
+#        creator is non-staff and not using the STAFF client;
 #      - if a non-staff user creates a DM (`is_direct: true`) inviting a
 #        staff user and requests room version 12 (MSC4289 creator infinite
 #        power), downgrades `room_version` to `"10"` so `widget_inject.py`
@@ -16,8 +24,11 @@
 #        `m.room.pinned_events`), hiding the Pin/Unpin UI action in Element X.
 #
 
+from collections.abc import Mapping
 import logging
 from typing import TYPE_CHECKING, Any
+
+from synapse.staff_filter import is_current_context_staff_client
 
 if TYPE_CHECKING:
     from synapse.events import EventBase
@@ -39,7 +50,8 @@ def _extract_requester_mxid(requester: Any) -> str:
 
 
 class PinBlocker:
-    """Third-party event rule restricting `m.room.pinned_events` to staff users."""
+    """Third-party event rule restricting `m.room.pinned_events` to staff
+    users and STAFF client (`X-STAFF-Client: 1`) sessions."""
 
     def __init__(self, hs: "HomeServer", store: "StaffStore") -> None:
         self._hs = hs
@@ -53,6 +65,9 @@ class PinBlocker:
             return bool(await fresh_fn(user_id))
         return bool(self._store.is_staff_user(user_id))
 
+    def _is_staff_client_context(self) -> bool:
+        return is_current_context_staff_client(self._hs)
+
     async def on_create_room(
         self,
         requester: Any,
@@ -64,21 +79,25 @@ class PinBlocker:
         if is_staff:
             return
 
-        # 1. Non-staff cannot pre-seed m.room.pinned_events in initial_state.
-        raw_initial_state = config.get("initial_state")
-        if isinstance(raw_initial_state, list):
-            stripped = [
-                s
-                for s in raw_initial_state
-                if not (isinstance(s, dict) and s.get("type") == PINNED_EVENTS_TYPE)
-            ]
-            if len(stripped) != len(raw_initial_state):
-                logger.info(
-                    "STAFF: stripped %s from room creation initial_state for non-staff %s",
-                    PINNED_EVENTS_TYPE,
-                    requester_mxid,
-                )
-                config["initial_state"] = stripped
+        # 1. Customer clients cannot pre-seed m.room.pinned_events in initial_state.
+        # Regular users operating via the STAFF client (`X-STAFF-Client: 1`) may.
+        if not self._is_staff_client_context():
+            raw_initial_state = config.get("initial_state")
+            if isinstance(raw_initial_state, list):
+                stripped = [
+                    s
+                    for s in raw_initial_state
+                    if not (
+                        isinstance(s, dict) and s.get("type") == PINNED_EVENTS_TYPE
+                    )
+                ]
+                if len(stripped) != len(raw_initial_state):
+                    logger.info(
+                        "STAFF: stripped %s from room creation initial_state for non-staff %s",
+                        PINNED_EVENTS_TYPE,
+                        requester_mxid,
+                    )
+                    config["initial_state"] = stripped
 
         # 2. If a non-staff user creates a direct message inviting a staff user,
         # avoid Room v12+ (MSC4289 immutable creator power) so the customer can
@@ -109,6 +128,40 @@ class PinBlocker:
             return True, None
 
         if await self._is_staff(event.sender):
+            return True, None
+
+        if self._is_staff_client_context():
+            room_id = getattr(event, "room_id", None)
+            dm_pin_fn = getattr(self._store, "dm_pinned_link_get", None)
+            tracked = (
+                await dm_pin_fn(room_id)
+                if callable(dm_pin_fn) and isinstance(room_id, str) and room_id
+                else None
+            )
+            if tracked is not None:
+                tracked_event_id = tracked.get("event_id")
+                ev_content = getattr(event, "content", None)
+                raw_pinned = (
+                    ev_content.get("pinned")
+                    if isinstance(ev_content, Mapping)
+                    else None
+                )
+                if (
+                    isinstance(tracked_event_id, str)
+                    and tracked_event_id
+                    and (
+                        not isinstance(raw_pinned, (list, tuple))
+                        or tracked_event_id not in raw_pinned
+                    )
+                ):
+                    logger.info(
+                        "STAFF: rejected %s in staff DM %s from non-staff %s (attempted to unpin tracked link %s)",
+                        event.type,
+                        room_id,
+                        event.sender,
+                        tracked_event_id,
+                    )
+                    return False, None
             return True, None
 
         logger.info(

@@ -101,6 +101,69 @@ def has_staff_header(
     return val in (header_value, header_value.lower(), b"1", b"true", b"True")
 
 
+def is_staff_client_http_request(
+    request: Optional["IRequest"],
+    hs: Optional["HomeServer"] = None,
+) -> bool:
+    """Return True if `request` carries the configured STAFF client header
+    (default `X-STAFF-Client: 1`), regardless of whether the authenticated
+    account is in `staff_users`."""
+    if request is None:
+        return False
+    header_name = STAFF_HEADER_NAME
+    header_value = STAFF_HEADER_VALUE
+    if hs is not None:
+        staff_cfg = getattr(getattr(hs, "config", None), "staff", None)
+        if staff_cfg is not None:
+            if not getattr(staff_cfg, "staff_enabled", True):
+                return False
+            cfg_name = getattr(staff_cfg, "staff_header_name", None)
+            cfg_val = getattr(staff_cfg, "staff_header_value", None)
+            if isinstance(cfg_name, str) and cfg_name:
+                header_name = cfg_name.encode("ascii", errors="ignore")
+            if isinstance(cfg_val, str) and cfg_val:
+                header_value = cfg_val.encode("ascii", errors="ignore")
+    return has_staff_header(request, header_name, header_value)
+
+
+def mark_current_context_staff_client(
+    request: Optional["IRequest"],
+    hs: Optional["HomeServer"] = None,
+) -> bool:
+    """Propagate the HTTP request's STAFF client flag onto the active
+    `LoggingContext.request` (if present) and return the resolved boolean."""
+    flag = is_staff_client_http_request(request, hs)
+    try:
+        from synapse.logging.context import current_context
+
+        ctx = current_context()
+        req_ctx = getattr(ctx, "request", None)
+        if req_ctx is not None:
+            req_ctx.is_staff_client = flag
+    except Exception:
+        pass
+    return flag
+
+
+def is_current_context_staff_client(
+    hs: Optional["HomeServer"] = None,
+) -> bool:
+    """Return True when the active `LoggingContext` belongs to an HTTP request
+    from the STAFF client (`X-STAFF-Client: 1`)."""
+    if hs is not None:
+        staff_cfg = getattr(getattr(hs, "config", None), "staff", None)
+        if staff_cfg is not None and not getattr(staff_cfg, "staff_enabled", True):
+            return False
+    try:
+        from synapse.logging.context import current_context
+
+        ctx = current_context()
+        req_ctx = getattr(ctx, "request", None)
+        return bool(getattr(req_ctx, "is_staff_client", False))
+    except Exception:
+        return False
+
+
 async def is_staff_request(
     request: Optional["IRequest"],
     hs: "HomeServer",

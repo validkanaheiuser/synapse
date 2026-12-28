@@ -352,6 +352,120 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
         self.assertEqual(len(cfg["initial_state"]), 1)
         self.assertEqual(cfg["initial_state"][0]["type"], "m.room.topic")
 
+    async def test_pin_blocker_allows_regular_user_on_staff_client_and_protects_tracked_dm_link(
+        self,
+    ) -> None:
+        from synapse.logging.context import ContextRequest, LoggingContext
+        from synapse.staff_filter import mark_current_context_staff_client
+
+        blocker = PinBlocker(self.hs, self.store)
+
+        ctx_req = ContextRequest(
+            request_id="PUT-1",
+            ip_address="127.0.0.1",
+            site_tag="8008",
+            requester=self.customer,
+            authenticated_entity=self.customer,
+            method="PUT",
+            url="/_matrix/client/v3/rooms/!grp:test/state/m.room.pinned_events/",
+            protocol="HTTP/1.1",
+            user_agent="element-desktop-hihi/1.12.6",
+            is_staff_client=False,
+        )
+        fake_http_req = SimpleNamespace(
+            getHeader=lambda h: (
+                b"1"
+                if (h in (b"X-STAFF-Client", b"x-staff-client", "X-STAFF-Client", "x-staff-client"))
+                else None
+            )
+        )
+
+        with LoggingContext(name="PUT-1", server_name="test", request=ctx_req):
+            # Before header marking (customer client): blocked
+            ev_group_pin = _fake_event(
+                "$p_grp",
+                PINNED_EVENTS_TYPE,
+                self.customer,
+                {"pinned": ["$msg_a"]},
+                state_key="",
+                room_id="!grp:test",
+            )
+            allowed, _ = await blocker.check_event_allowed(ev_group_pin)
+            self.assertFalse(allowed)
+
+            # Regular user on STAFF client (X-STAFF-Client: 1): allowed in groups & normal DMs
+            self.assertTrue(mark_current_context_staff_client(fake_http_req, self.hs))
+            allowed, _ = await blocker.check_event_allowed(ev_group_pin)
+            self.assertTrue(allowed)
+
+            # Unpinning own pin in group room / normal DM: allowed
+            ev_group_unpin = _fake_event(
+                "$p_grp2",
+                PINNED_EVENTS_TYPE,
+                self.customer,
+                {"pinned": []},
+                state_key="",
+                room_id="!grp:test",
+            )
+            allowed, _ = await blocker.check_event_allowed(ev_group_unpin)
+            self.assertTrue(allowed)
+
+            # Room creation from STAFF client preserves initial_state pinned events
+            requester = SimpleNamespace(
+                user=SimpleNamespace(to_string=lambda: self.customer)
+            )
+            cfg = {
+                "is_direct": False,
+                "initial_state": [
+                    {
+                        "type": PINNED_EVENTS_TYPE,
+                        "state_key": "",
+                        "content": {"pinned": ["$x"]},
+                    }
+                ],
+            }
+            await blocker.on_create_room(requester, cfg)
+            self.assertEqual(len(cfg["initial_state"]), 1)
+
+            # In a staff DM with a tracked auto-pinned link, non-staff on STAFF client
+            # may pin additional events while keeping the tracked link, but cannot unpin it.
+            await self.store.dm_pinned_link_upsert(
+                "!dm:test", self.staff, "$staff_link_ev", "hash123"
+            )
+            ev_dm_add_pin = _fake_event(
+                "$p_dm_ok",
+                PINNED_EVENTS_TYPE,
+                self.customer,
+                {"pinned": ["$staff_link_ev", "$extra_msg"]},
+                state_key="",
+                room_id="!dm:test",
+            )
+            allowed, _ = await blocker.check_event_allowed(ev_dm_add_pin)
+            self.assertTrue(allowed)
+
+            ev_dm_strip_link = _fake_event(
+                "$p_dm_bad",
+                PINNED_EVENTS_TYPE,
+                self.customer,
+                {"pinned": ["$extra_msg"]},
+                state_key="",
+                room_id="!dm:test",
+            )
+            allowed, _ = await blocker.check_event_allowed(ev_dm_strip_link)
+            self.assertFalse(allowed)
+
+            # Allowlisted staff can still modify/unpin in staff DM
+            ev_staff_unpin = _fake_event(
+                "$p_dm_staff",
+                PINNED_EVENTS_TYPE,
+                self.staff,
+                {"pinned": []},
+                state_key="",
+                room_id="!dm:test",
+            )
+            allowed, _ = await blocker.check_event_allowed(ev_staff_unpin)
+            self.assertTrue(allowed)
+
     async def test_sync_pinned_links_inject_noop_edit_and_demote_customer_pl(
         self,
     ) -> None:

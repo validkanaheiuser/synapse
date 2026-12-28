@@ -48,6 +48,7 @@ from synapse.logging.context import (
     PreserveLoggingContext,
 )
 from synapse.metrics import SERVER_NAME_LABEL
+from synapse.staff_filter import is_staff_client_http_request
 from synapse.types import ISynapseReactor, Requester
 
 if TYPE_CHECKING:
@@ -451,6 +452,9 @@ class SynapseRequest(Request):
                 url=self.get_redacted_uri(),
                 protocol=self.clientproto.decode("ascii", errors="replace"),
                 user_agent=get_request_user_agent(self),
+                is_staff_client=is_staff_client_http_request(
+                    self, getattr(self.synapse_site, "hs", None)
+                ),
             ),
         )
 

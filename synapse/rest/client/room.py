@@ -106,6 +106,7 @@ from synapse.staff_filter import (
     is_redaction_event,
     is_replace_relation,
     is_staff_request,
+    mark_current_context_staff_client,
     mask_event_dict_for_non_staff,
     mask_user_id,
     mask_user_if_needed,
@@ -296,6 +297,7 @@ class RoomCreateRestServlet(TransactionRestServlet):
     async def _do(
         self, request: SynapseRequest, requester: Requester
     ) -> tuple[int, JsonDict]:
+        mark_current_context_staff_client(request, self._hs)
         allow_masked_invites = await can_requester_contact_masked_user(
             request, self._hs, requester
         )
@@ -705,6 +707,7 @@ class RoomStateEventRestServlet(RestServlet):
     ) -> tuple[int, JsonDict]:
         raw_state_key = state_key
         state_key = unmask_user_id(state_key)
+        mark_current_context_staff_client(request, self._hs)
         requester = await self.auth.get_user_by_req(request, allow_guest=True)
 
         if txn_id:

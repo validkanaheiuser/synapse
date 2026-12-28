@@ -235,6 +235,7 @@ class ContextRequest:
     url: str
     protocol: str
     user_agent: str
+    is_staff_client: bool = False
 
 
 LoggingContextOrSentinel = Union["LoggingContext", "_Sentinel"]
