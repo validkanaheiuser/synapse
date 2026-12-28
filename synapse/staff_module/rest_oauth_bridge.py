@@ -222,21 +222,12 @@ def _wants_json_response(
     request: "SynapseRequest", form: Optional[Dict[str, str]] = None
 ) -> bool:
     """Return True when the caller is an external static SSO page (e.g. hosted
-    on Google Cloud Storage Bucket) requesting a CORS JSON payload instead of
-    server-rendered HTML / HTTP 303 browser redirect."""
+    on Google Cloud Storage Bucket) explicitly requesting a CORS JSON payload
+    via `format=json` or a JSON request body."""
     fmt = (form or {}).get("format") or _arg_str(request, "format")
     if fmt and fmt.strip().lower() == "json":
         return True
     try:
-        accept = request.getHeader(b"Accept") or request.getHeader(b"accept")
-        if accept:
-            acc_s = (
-                accept.decode("latin1", errors="ignore")
-                if isinstance(accept, bytes)
-                else str(accept)
-            ).lower()
-            if "application/json" in acc_s and "text/html" not in acc_s:
-                return True
         ctype = request.getHeader(b"Content-Type") or request.getHeader(b"content-type")
         if ctype:
             ct_s = (
