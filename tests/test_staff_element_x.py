@@ -569,6 +569,49 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         self.assertIn("create", meta["prompt_values_supported"])
         self.assertIn("S256", meta["code_challenge_methods_supported"])
 
+    def test_oauth_authorize_ui_isolates_login_vs_register_and_renders_vi_errors(
+        self,
+    ) -> None:
+        from synapse.staff_module.rest_oauth_bridge import _render_authorize_page
+
+        login_html = _render_authorize_page(
+            server_name="xchat247.com",
+            mode="login",
+            reg_enabled=True,
+            captcha_enabled=True,
+            recaptcha_site_key="site_key_123",
+            oauth_params={"client_id": "elx_1"},
+        )
+        self.assertIn("Đăng nhập", login_html)
+        self.assertNotIn("xchat247.com", login_html)
+        self.assertNotIn("input-prefix", login_html)
+        self.assertNotIn("input-suffix", login_html)
+        self.assertNotIn("Tạo tài khoản", login_html)
+        self.assertNotIn("switchMode", login_html)
+        self.assertNotIn('name="password_confirm"', login_html)
+        self.assertIn("btn-spinner", login_html)
+        self.assertIn("top-loader", login_html)
+
+        reg_html = _render_authorize_page(
+            server_name="xchat247.com",
+            mode="register",
+            reg_enabled=True,
+            captcha_enabled=True,
+            recaptcha_site_key="site_key_123",
+            oauth_params={"client_id": "elx_1", "prompt": "create"},
+            error_msg="Mật khẩu nhập lại không khớp.",
+        )
+        self.assertIn("Tạo tài khoản", reg_html)
+        self.assertNotIn("xchat247.com", reg_html)
+        self.assertNotIn("input-prefix", reg_html)
+        self.assertNotIn("input-suffix", reg_html)
+        self.assertNotIn("switchMode", reg_html)
+        self.assertNotIn("tab-login", reg_html)
+        self.assertNotIn(">Đăng nhập<", reg_html)
+        self.assertIn("password_confirm", reg_html)
+        self.assertIn("Mật khẩu nhập lại không khớp.", reg_html)
+        self.assertIn("captcha-loader", reg_html)
+
     async def test_oauth_token_pkce_exchange_single_use_and_refresh_rotation(
         self,
     ) -> None:

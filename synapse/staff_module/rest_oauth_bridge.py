@@ -217,22 +217,429 @@ def _friendly_synapse_error(err: SynapseError) -> str:
     code = getattr(err, "errcode", None)
     msg = getattr(err, "msg", str(err))
     if code == Codes.USER_IN_USE:
-        return "Tên đăng nhập này đã có người sử dụng. Vui lòng chọn tên khác."
+        return "Tên đăng nhập này đã được sử dụng. Vui lòng chọn tên khác."
     if code == Codes.INVALID_USERNAME:
         return "Tên đăng nhập không hợp lệ (chỉ dùng chữ thường a-z, số 0-9 và ký tự . _ = -)."
     if code == Codes.EXCLUSIVE:
         return "Tên đăng nhập này thuộc danh sách bảo lưu của hệ thống."
+    if code == getattr(Codes, "USER_DEACTIVATED", "M_USER_DEACTIVATED"):
+        return "Tài khoản này đã bị vô hiệu hóa. Vui lòng liên hệ quản trị viên."
     if code == Codes.FORBIDDEN:
-        return "Sai tên đăng nhập hoặc mật khẩu."
+        low_msg = (msg or "").lower()
+        if "deactivated" in low_msg:
+            return "Tài khoản này đã bị vô hiệu hóa. Vui lòng liên hệ quản trị viên."
+        return "Tên đăng nhập hoặc mật khẩu không chính xác."
     if code == Codes.RESOURCE_LIMIT_EXCEEDED or err.code == 429:
-        return "Thao tác quá nhanh, vui lòng đợi ít phút rồi thử lại."
+        return "Bạn thao tác quá nhanh. Vui lòng đợi ít phút rồi thử lại."
     if code == Codes.WEAK_PASSWORD:
-        return f"Mật khẩu chưa đạt yêu cầu bảo mật: {msg}"
-    return str(msg or "Không thể thực hiện yêu cầu.")
+        return "Mật khẩu chưa đạt yêu cầu bảo mật. Vui lòng chọn mật khẩu mạnh hơn."
+    if not msg or msg.isascii():
+        return "Không thể thực hiện yêu cầu lúc này. Vui lòng kiểm tra lại thông tin và thử lại."
+    return str(msg)
 
 
 def _oauth_pattern(suffix: str) -> List[re.Pattern]:
     return [re.compile(r"^/oauth2" + suffix + r"$")]
+
+
+_MATRIX_SHARED_CSS = """
+  :root {
+    --bg: #f4f6fa;
+    --bg-accent: rgba(13, 189, 139, 0.07);
+    --card: #ffffff;
+    --card-border: #e1e6ed;
+    --card-shadow: 0 12px 36px -8px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+    --input-bg: #f8fafc;
+    --input-border: #cbd5e1;
+    --input-hover: #94a3b8;
+    --text: #15191e;
+    --muted: #616b78;
+    --subtle: #8d97a5;
+    --primary: #0dbd8b;
+    --primary-hover: #09a679;
+    --primary-active: #078f68;
+    --ring: rgba(13, 189, 139, 0.22);
+    --badge-bg: rgba(13, 189, 139, 0.1);
+    --badge-border: rgba(13, 189, 139, 0.25);
+    --badge-text: #088a64;
+    --err-bg: #fef2f2;
+    --err-border: #fecaca;
+    --err-text: #b91c1c;
+    --err-ring: rgba(220, 38, 38, 0.18);
+    --ok-bg: #ecfdf5;
+    --ok-border: #a7f3d0;
+    --ok-text: #065f46;
+    --logo-fg: #15191e;
+    --shimmer-a: #eef2f6;
+    --shimmer-b: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0f14;
+      --bg-accent: rgba(13, 189, 139, 0.09);
+      --card: #141a21;
+      --card-border: #252f3b;
+      --card-shadow: 0 20px 48px -12px rgba(0, 0, 0, 0.65);
+      --input-bg: #0e1318;
+      --input-border: #2c3746;
+      --input-hover: #415166;
+      --text: #f3f6f9;
+      --muted: #93a0b0;
+      --subtle: #687687;
+      --primary: #0dbd8b;
+      --primary-hover: #13cfa0;
+      --primary-active: #0aa97c;
+      --ring: rgba(13, 189, 139, 0.26);
+      --badge-bg: rgba(13, 189, 139, 0.12);
+      --badge-border: rgba(13, 189, 139, 0.28);
+      --badge-text: #34e0af;
+      --err-bg: rgba(127, 29, 29, 0.28);
+      --err-border: rgba(248, 113, 113, 0.38);
+      --err-text: #fca5a5;
+      --err-ring: rgba(248, 113, 113, 0.22);
+      --ok-bg: rgba(6, 78, 59, 0.35);
+      --ok-border: rgba(52, 211, 153, 0.4);
+      --ok-text: #a7f3d0;
+      --logo-fg: #f3f6f9;
+      --shimmer-a: #1a222c;
+      --shimmer-b: #232e3b;
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    min-height: 100dvh;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: var(--bg);
+    background-image: radial-gradient(circle at 50% 0%, var(--bg-accent) 0%, transparent 62%);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)) 16px;
+  }
+  .shell {
+    width: 100%;
+    max-width: 420px;
+    animation: cardIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes cardIn {
+    from { opacity: 0; transform: translateY(8px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  .card {
+    position: relative;
+    overflow: hidden;
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 18px;
+    padding: 28px 24px 24px;
+    box-shadow: var(--card-shadow);
+  }
+  .top-loader {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: transparent;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  .card.is-loading .top-loader {
+    opacity: 1;
+    background: var(--badge-bg);
+  }
+  .top-loader::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: -40%;
+    width: 40%;
+    height: 100%;
+    background: linear-gradient(90deg, transparent, var(--primary), transparent);
+    animation: barSlide 1.05s infinite ease-in-out;
+  }
+  @keyframes barSlide {
+    0%   { left: -40%; }
+    100% { left: 100%; }
+  }
+  .brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    margin-bottom: 22px;
+  }
+  .matrix-mark {
+    width: 50px;
+    height: 50px;
+    border-radius: 14px;
+    background: var(--input-bg);
+    border: 1px solid var(--card-border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--logo-fg);
+    margin-bottom: 14px;
+  }
+  h1 {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0 0 6px 0;
+    line-height: 1.25;
+  }
+  .subtitle {
+    font-size: 13.5px;
+    color: var(--muted);
+    margin: 0;
+    line-height: 1.45;
+  }
+  .alert {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 13px;
+    border-radius: 12px;
+    font-size: 13.5px;
+    line-height: 1.45;
+    margin-bottom: 16px;
+    animation: alertShake 0.28s ease;
+  }
+  .alert svg {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .alert-err {
+    background: var(--err-bg);
+    border: 1px solid var(--err-border);
+    color: var(--err-text);
+  }
+  .alert-ok {
+    background: var(--ok-bg);
+    border: 1px solid var(--ok-border);
+    color: var(--ok-text);
+  }
+  @keyframes alertShake {
+    0%, 100% { transform: translateX(0); }
+    25%      { transform: translateX(-4px); }
+    75%      { transform: translateX(4px); }
+  }
+  .field {
+    margin-bottom: 15px;
+  }
+  label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 6px;
+  }
+  .input-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  input[type="text"], input[type="password"] {
+    width: 100%;
+    height: 46px;
+    padding: 0 14px;
+    font-size: 16px; /* 16px prevents iOS Safari auto-zoom on focus */
+    color: var(--text);
+    background: var(--input-bg);
+    border: 1px solid var(--input-border);
+    border-radius: 11px;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+  }
+  input.has-eye { padding-right: 44px; }
+  input:hover:not(:disabled):not([readonly]) {
+    border-color: var(--input-hover);
+  }
+  input:focus:not([readonly]) {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3.5px var(--ring);
+    background: var(--card);
+  }
+  input.is-invalid {
+    border-color: #ef4444;
+    box-shadow: 0 0 0 3px var(--err-ring);
+  }
+  input:disabled, input[readonly] {
+    opacity: 0.68;
+    pointer-events: none;
+  }
+  .eye-btn {
+    position: absolute;
+    right: 6px;
+    width: 36px;
+    height: 36px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .eye-btn:hover { color: var(--text); }
+  .hint {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 5px;
+    line-height: 1.4;
+  }
+  .captcha-area {
+    position: relative;
+    min-height: 78px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 14px 0 16px;
+  }
+  .captcha-skeleton {
+    position: absolute;
+    inset: 0;
+    border-radius: 10px;
+    border: 1px dashed var(--input-border);
+    background: linear-gradient(90deg, var(--shimmer-a) 25%, var(--shimmer-b) 50%, var(--shimmer-a) 75%);
+    background-size: 200% 100%;
+    animation: shimmer 1.4s infinite linear;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  @keyframes shimmer {
+    0%   { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+  .g-recaptcha {
+    position: relative;
+    z-index: 1;
+  }
+  .submit-btn {
+    width: 100%;
+    height: 48px;
+    border: none;
+    border-radius: 12px;
+    background: var(--primary);
+    color: #ffffff;
+    font-size: 15.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    margin-top: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    transition: background-color 0.15s ease, transform 0.08s ease, opacity 0.15s ease;
+  }
+  .submit-btn:hover:not(:disabled) { background: var(--primary-hover); }
+  .submit-btn:active:not(:disabled) { background: var(--primary-active); transform: scale(0.992); }
+  .submit-btn:disabled { opacity: 0.78; cursor: wait; }
+  .spinner {
+    width: 19px;
+    height: 19px;
+    border-radius: 50%;
+    border: 2.4px solid rgba(255, 255, 255, 0.32);
+    border-top-color: #ffffff;
+    animation: spin 0.7s linear infinite;
+    flex-shrink: 0;
+  }
+  .spinner-sm {
+    width: 14px;
+    height: 14px;
+    border-width: 2px;
+    border-color: var(--input-border);
+    border-top-color: var(--primary);
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  .footer {
+    margin-top: 16px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .hidden { display: none !important; }
+  @media (max-width: 440px) {
+    body { padding: max(12px, env(safe-area-inset-top)) 12px max(16px, env(safe-area-inset-bottom)) 12px; }
+    .card { padding: 24px 18px 20px; border-radius: 16px; }
+    h1 { font-size: 20px; }
+  }
+  @media (max-width: 356px) {
+    .g-recaptcha { transform: scale(0.88); transform-origin: center; }
+  }
+"""
+
+_MATRIX_LOGO_SVG = """<svg width="26" height="26" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+  <path d="M5.5 3.5H2.75V24.5H5.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22.5 3.5H25.25V24.5H22.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.5 18.5V10.2C8.5 9.8 8.8 9.5 9.2 9.5H10.1C10.5 9.5 10.8 9.8 10.8 10.2V11.1C11.4 10.1 12.4 9.4 13.7 9.4C15 9.4 16 10.1 16.5 11.2C17.2 10.1 18.3 9.4 19.7 9.4C21.5 9.4 22.6 10.6 22.6 12.6V18.5H20.1V13.1C20.1 12 19.5 11.4 18.6 11.4C17.6 11.4 17 12.1 17 13.2V18.5H14.5V13.1C14.5 12 13.9 11.4 13 11.4C12 11.4 11.4 12.1 11.4 13.2V18.5H8.5Z" fill="currentColor" transform="translate(-1.5, 0) scale(0.95)"/>
+</svg>"""
+
+_ALERT_ICON_SVG = """<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+  <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/>
+</svg>"""
+
+_OK_ICON_SVG = """<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+  <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z" clip-rule="evenodd"/>
+</svg>"""
+
+_EYE_BUTTON_HTML = """<button type="button" class="eye-btn" onclick="togglePw(this)" aria-label="Hiện hoặc ẩn mật khẩu" tabindex="-1">
+  <svg class="ic-eye" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.06 12.35a1 1 0 0 1 0-.7C3.78 7.5 7.56 5 12 5s8.22 2.5 9.94 6.65a1 1 0 0 1 0 .7C20.22 16.5 16.44 19 12 19s-8.22-2.5-9.94-6.65Z"/><circle cx="12" cy="12" r="3"/></svg>
+  <svg class="ic-off hidden" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c4.44 0 8.22 2.5 9.94 6.65a1 1 0 0 1 0 .7 10.6 10.6 0 0 1-4.12 5.19"/><path d="M6.61 6.61A10.63 10.63 0 0 0 2.06 11.65a1 1 0 0 0 0 .7C3.78 16.5 7.56 19 12 19a10.4 10.4 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/><path d="M9.88 9.88a3 3 0 0 0 4.24 4.24"/></svg>
+</button>"""
+
+
+def _render_oauth_error_page(server_name: str, message: str) -> str:
+    esc = html.escape
+    return f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lỗi xác thực</title>
+<style>{_MATRIX_SHARED_CSS}</style>
+</head>
+<body>
+<div class="shell">
+  <div class="card">
+    <div class="brand">
+      <div class="matrix-mark">{_MATRIX_LOGO_SVG}</div>
+      <h1>Không thể xác thực</h1>
+      <p class="subtitle">Yêu cầu đăng nhập từ ứng dụng không hợp lệ hoặc đã hết hạn.</p>
+    </div>
+    <div class="alert alert-err" role="alert">
+      {_ALERT_ICON_SVG}
+      <div>{esc(message or "Vui lòng đóng cửa sổ này và mở lại từ ứng dụng.")}</div>
+    </div>
+  </div>
+  <div class="footer">Bảo mật theo giao thức Matrix &bull; OAuth 2.0</div>
+</div>
+</body>
+</html>"""
 
 
 def _render_authorize_page(
@@ -248,243 +655,277 @@ def _render_authorize_page(
 ) -> str:
     esc = html.escape
     is_reg = mode == "register"
-    hidden_inputs = "\n".join(
+    reg_closed = is_reg and not reg_enabled
+    show_captcha = is_reg and reg_enabled and captcha_enabled and bool(recaptcha_site_key)
+
+    page_title = "Tạo tài khoản" if is_reg else "Đăng nhập"
+    subtitle = (
+        "Điền thông tin bên dưới để tạo tài khoản mới"
+        if is_reg
+        else "Đăng nhập vào tài khoản của bạn để tiếp tục"
+    )
+    submit_label = "Tạo tài khoản" if is_reg else "Đăng nhập"
+    loading_label = "Đang tạo tài khoản..." if is_reg else "Đang đăng nhập..."
+
+    hidden_inputs = "\n    ".join(
         f'<input type="hidden" name="{esc(k, True)}" value="{esc(v, True)}">'
         for k, v in oauth_params.items()
         if v != ""
     )
-    error_block = (
-        f'<div class="err" role="alert">{esc(error_msg)}</div>' if error_msg else ""
-    )
+
+    alert_cls = "" if error_msg else "hidden"
+    error_block = f"""<div id="alert-box" class="alert alert-err {alert_cls}" role="alert" aria-live="assertive">
+      {_ALERT_ICON_SVG}
+      <div id="alert-text">{esc(error_msg)}</div>
+    </div>"""
+
     captcha_script = (
-        '<script src="https://www.google.com/recaptcha/api.js?hl=vi" async defer></script>'
-        if (reg_enabled and captcha_enabled and recaptcha_site_key)
+        '<script src="https://www.google.com/recaptcha/api.js?hl=vi&onload=onCaptchaReady&render=explicit" async defer></script>'
+        if show_captcha
         else ""
     )
-    captcha_widget = (
-        f'<div class="captcha-wrap"><div class="g-recaptcha" data-sitekey="{esc(recaptcha_site_key, True)}"></div></div>'
-        if (reg_enabled and captcha_enabled and recaptcha_site_key)
+    captcha_section = (
+        f"""<div class="captcha-area" id="captcha-area">
+      <div class="captcha-skeleton" id="captcha-loader">
+        <span class="spinner spinner-sm"></span>
+        <span>Đang tải mã bảo mật...</span>
+      </div>
+      <div id="recaptcha-box" class="g-recaptcha" data-sitekey="{esc(recaptcha_site_key, True)}"></div>
+    </div>"""
+        if show_captcha
         else ""
     )
 
-    reg_tab_btn = (
-        f'<button type="button" id="tab-reg" class="tab {"active" if is_reg else ""}" '
-        f'onclick="switchMode(\'register\')">Tạo tài khoản</button>'
-        if reg_enabled
+    confirm_section = (
+        f"""<div class="field">
+      <label for="password_confirm">Xác nhận mật khẩu</label>
+      <div class="input-box">
+        <input type="password" id="password_confirm" name="password_confirm" class="has-eye"
+               placeholder="Nhập lại mật khẩu" maxlength="128" autocomplete="new-password" required>
+        {_EYE_BUTTON_HTML}
+      </div>
+    </div>"""
+        if is_reg
         else ""
+    )
+
+    user_hint = (
+        '<div class="hint">Từ 3–32 ký tự: chữ thường (a-z), chữ số (0-9) và . _ -</div>'
+        if is_reg
+        else ""
+    )
+
+    pw_autocomplete = "new-password" if is_reg else "current-password"
+    pw_placeholder = "Từ 6–128 ký tự" if is_reg else "Nhập mật khẩu của bạn"
+    user_max_len = "32" if is_reg else "64"
+
+    form_html = (
+        ""
+        if reg_closed
+        else f"""<form id="auth-form" method="POST" action="/oauth2/authorize" autocomplete="on" novalidate>
+    {hidden_inputs}
+    <input type="hidden" name="form_mode" value="{esc('register' if is_reg else 'login', True)}">
+
+    <div class="field">
+      <label for="username">Tên đăng nhập</label>
+      <div class="input-box">
+        <input type="text" id="username" name="username"
+               value="{esc(username_val, True)}" placeholder="Nhập tên đăng nhập"
+               maxlength="{user_max_len}" autocapitalize="none" autocorrect="off"
+               spellcheck="false" autocomplete="username" required>
+      </div>
+      {user_hint}
+    </div>
+
+    <div class="field">
+      <label for="password">Mật khẩu</label>
+      <div class="input-box">
+        <input type="password" id="password" name="password" class="has-eye"
+               placeholder="{pw_placeholder}" maxlength="128" autocomplete="{pw_autocomplete}" required>
+        {_EYE_BUTTON_HTML}
+      </div>
+    </div>
+
+    {confirm_section}
+    {captcha_section}
+
+    <button type="submit" id="submit-btn" class="submit-btn"
+            data-default-label="{esc(submit_label, True)}"
+            data-loading-label="{esc(loading_label, True)}">
+      <span id="btn-spinner" class="spinner hidden" aria-hidden="true"></span>
+      <span id="btn-label">{esc(submit_label)}</span>
+    </button>
+  </form>"""
     )
 
     return f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>{esc(server_name)} — Tài khoản</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{esc(page_title)}</title>
 {captcha_script}
-<style>
-  :root {{
-    --bg: #f4f6fb;
-    --card: #ffffff;
-    --text: #0f172a;
-    --muted: #64748b;
-    --border: #cbd5e1;
-    --primary: #0dbd8b;
-    --primary-hover: #0aa377;
-    --err-bg: #fef2f2;
-    --err-border: #fecaca;
-    --err-text: #b91c1c;
-    --tab-bg: #e2e8f0;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #0f1419;
-      --card: #182028;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --border: #334155;
-      --primary: #0dbd8b;
-      --primary-hover: #14d49d;
-      --err-bg: #3b1219;
-      --err-border: #7f1d1d;
-      --err-text: #fca5a5;
-      --tab-bg: #0b1015;
-    }}
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0;
-    min-height: 100vh;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-  }}
-  .card {{
-    width: 100%;
-    max-width: 400px;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 22px 20px;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.12);
-  }}
-  .server-badge {{
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--primary);
-    text-align: center;
-    letter-spacing: 0.03em;
-    margin-bottom: 4px;
-  }}
-  h1 {{
-    font-size: 20px;
-    margin: 0 0 16px 0;
-    text-align: center;
-  }}
-  .tabs {{
-    display: flex;
-    background: var(--tab-bg);
-    border-radius: 10px;
-    padding: 4px;
-    margin-bottom: 16px;
-    gap: 4px;
-  }}
-  .tab {{
-    flex: 1;
-    border: none;
-    background: transparent;
-    color: var(--muted);
-    font-size: 14px;
-    font-weight: 600;
-    padding: 9px 10px;
-    border-radius: 8px;
-    cursor: pointer;
-  }}
-  .tab.active {{
-    background: var(--card);
-    color: var(--text);
-    box-shadow: 0 1px 4px rgba(0,0,0,0.12);
-  }}
-  .err {{
-    background: var(--err-bg);
-    border: 1px solid var(--err-border);
-    color: var(--err-text);
-    padding: 10px 12px;
-    border-radius: 10px;
-    font-size: 13.5px;
-    margin-bottom: 14px;
-    line-height: 1.4;
-  }}
-  label {{
-    display: block;
-    font-size: 13px;
-    font-weight: 600;
-    margin-bottom: 5px;
-    color: var(--muted);
-  }}
-  .field {{
-    margin-bottom: 13px;
-  }}
-  input[type="text"], input[type="password"] {{
-    width: 100%;
-    padding: 11px 12px;
-    font-size: 15px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: transparent;
-    color: var(--text);
-    outline: none;
-  }}
-  input:focus {{
-    border-color: var(--primary);
-  }}
-  .hint {{
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 4px;
-  }}
-  .captcha-wrap {{
-    display: flex;
-    justify-content: center;
-    margin: 12px 0 14px 0;
-    overflow-x: auto;
-  }}
-  .submit-btn {{
-    width: 100%;
-    border: none;
-    border-radius: 10px;
-    background: var(--primary);
-    color: #ffffff;
-    font-size: 15.5px;
-    font-weight: 700;
-    padding: 12px;
-    cursor: pointer;
-    margin-top: 4px;
-  }}
-  .submit-btn:hover {{
-    background: var(--primary-hover);
-  }}
-  .hidden {{ display: none !important; }}
-</style>
+<style>{_MATRIX_SHARED_CSS}</style>
 </head>
 <body>
-<div class="card">
-  <div class="server-badge">{esc(server_name)}</div>
-  <h1 id="page-title">{"Tạo tài khoản mới" if is_reg else "Đăng nhập"}</h1>
+<div class="shell">
+  <div class="card" id="auth-card">
+    <div class="top-loader" aria-hidden="true"></div>
+    <div class="brand">
+      <div class="matrix-mark">{_MATRIX_LOGO_SVG}</div>
+      <h1>{esc(page_title)}</h1>
+      <p class="subtitle">{esc(subtitle)}</p>
+    </div>
 
-  <div class="tabs {'hidden' if not reg_enabled else ''}">
-    <button type="button" id="tab-login" class="tab {"" if is_reg else "active"}" onclick="switchMode('login')">Đăng nhập</button>
-    {reg_tab_btn}
+    {error_block}
+    {form_html}
   </div>
-
-  {error_block}
-
-  <form method="POST" action="/oauth2/authorize" autocomplete="on">
-    {hidden_inputs}
-    <input type="hidden" id="form_mode" name="form_mode" value="{esc('register' if is_reg else 'login', True)}">
-
-    <div class="field">
-      <label for="username">Tên đăng nhập</label>
-      <input type="text" id="username" name="username" value="{esc(username_val, True)}"
-             placeholder="vd: nguyenvana" autocapitalize="none" autocorrect="off" required>
-      <div id="user-hint" class="hint {'' if is_reg else 'hidden'}">Chỉ dùng chữ thường (a-z), số (0-9) và . _ -</div>
-    </div>
-
-    <div class="field">
-      <label for="password">Mật khẩu</label>
-      <input type="password" id="password" name="password" placeholder="Nhập mật khẩu" required>
-    </div>
-
-    <div id="confirm-wrap" class="field {'' if is_reg else 'hidden'}">
-      <label for="password_confirm">Nhập lại mật khẩu</label>
-      <input type="password" id="password_confirm" name="password_confirm" placeholder="Nhập lại mật khẩu">
-    </div>
-
-    <div id="captcha-section" class="{'' if is_reg else 'hidden'}">
-      {captcha_widget}
-    </div>
-
-    <button type="submit" id="submit-btn" class="submit-btn">{"Tạo tài khoản" if is_reg else "Đăng nhập"}</button>
-  </form>
+  <div class="footer">Bảo mật theo giao thức Matrix &bull; OAuth 2.0</div>
 </div>
 <script>
-function switchMode(m) {{
-  var isReg = (m === 'register');
-  document.getElementById('form_mode').value = isReg ? 'register' : 'login';
-  document.getElementById('page-title').textContent = isReg ? 'Tạo tài khoản mới' : 'Đăng nhập';
-  document.getElementById('submit-btn').textContent = isReg ? 'Tạo tài khoản' : 'Đăng nhập';
-  document.getElementById('confirm-wrap').classList.toggle('hidden', !isReg);
-  document.getElementById('user-hint').classList.toggle('hidden', !isReg);
-  var cap = document.getElementById('captcha-section');
-  if (cap) cap.classList.toggle('hidden', !isReg);
-  var tl = document.getElementById('tab-login');
-  var tr = document.getElementById('tab-reg');
-  if (tl) tl.classList.toggle('active', !isReg);
-  if (tr) tr.classList.toggle('active', isReg);
+var captchaWidgetId = null;
+var captchaRendered = false;
+var isSubmitting = false;
+function onCaptchaReady() {{
+  var box = document.getElementById('recaptcha-box');
+  if (!box || !window.grecaptcha || captchaRendered) return;
+  try {{
+    captchaWidgetId = window.grecaptcha.render(box, {{
+      sitekey: box.getAttribute('data-sitekey'),
+      callback: function() {{ clearAlert(); }}
+    }});
+    captchaRendered = true;
+    var loader = document.getElementById('captcha-loader');
+    if (loader) loader.classList.add('hidden');
+  }} catch (e) {{}}
 }}
+function togglePw(btn) {{
+  if (isSubmitting) return;
+  var input = btn.parentElement.querySelector('input');
+  if (!input) return;
+  var show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  btn.querySelector('.ic-eye').classList.toggle('hidden', show);
+  btn.querySelector('.ic-off').classList.toggle('hidden', !show);
+}}
+function showAlert(msg, badInput) {{
+  var box = document.getElementById('alert-box');
+  var txt = document.getElementById('alert-text');
+  if (!box || !txt) return;
+  txt.textContent = msg;
+  box.classList.remove('hidden');
+  box.style.animation = 'none';
+  void box.offsetWidth;
+  box.style.animation = '';
+  document.querySelectorAll('input.is-invalid').forEach(function(el) {{ el.classList.remove('is-invalid'); }});
+  if (badInput) {{
+    badInput.classList.add('is-invalid');
+    badInput.focus();
+  }}
+}}
+function clearAlert() {{
+  var box = document.getElementById('alert-box');
+  if (box) box.classList.add('hidden');
+  document.querySelectorAll('input.is-invalid').forEach(function(el) {{ el.classList.remove('is-invalid'); }});
+}}
+function setLoading(active) {{
+  isSubmitting = active;
+  var card = document.getElementById('auth-card');
+  var btn = document.getElementById('submit-btn');
+  var sp = document.getElementById('btn-spinner');
+  var lbl = document.getElementById('btn-label');
+  if (!btn || !card) return;
+  card.classList.toggle('is-loading', active);
+  btn.disabled = active;
+  btn.setAttribute('aria-busy', active ? 'true' : 'false');
+  document.querySelectorAll('#auth-form input[type="text"], #auth-form input[type="password"]').forEach(function(inp) {{
+    if (active) inp.setAttribute('readonly', 'readonly');
+    else inp.removeAttribute('readonly');
+  }});
+  if (sp) sp.classList.toggle('hidden', !active);
+  if (lbl) lbl.textContent = active ? btn.getAttribute('data-loading-label') : btn.getAttribute('data-default-label');
+}}
+window.addEventListener('pageshow', function(ev) {{
+  if (ev.persisted) setLoading(false);
+}});
+(function() {{
+  var form = document.getElementById('auth-form');
+  if (!form) return;
+  var isReg = {'true' if is_reg else 'false'};
+  var hasCaptcha = {'true' if show_captcha else 'false'};
+  var uEl = document.getElementById('username');
+  var pEl = document.getElementById('password');
+  var cEl = document.getElementById('password_confirm');
+  [uEl, pEl, cEl].forEach(function(el) {{
+    if (el) el.addEventListener('input', function() {{ el.classList.remove('is-invalid'); }});
+  }});
+  form.addEventListener('submit', function(ev) {{
+    if (isSubmitting) {{
+      ev.preventDefault();
+      return;
+    }}
+    var rawU = (uEl.value || '').trim();
+    if (rawU.charAt(0) === '@') rawU = rawU.slice(1);
+    var colonIdx = rawU.indexOf(':');
+    if (colonIdx > 0) rawU = rawU.slice(0, colonIdx);
+    rawU = rawU.trim();
+    if (!rawU) {{
+      ev.preventDefault();
+      showAlert('Vui lòng nhập tên đăng nhập.', uEl);
+      return;
+    }}
+    var minUserLen = isReg ? 3 : 2;
+    var maxUserLen = isReg ? 32 : 64;
+    if (rawU.length < minUserLen || rawU.length > maxUserLen) {{
+      ev.preventDefault();
+      showAlert('Tên đăng nhập phải có độ dài từ ' + minUserLen + ' đến ' + maxUserLen + ' ký tự.', uEl);
+      return;
+    }}
+    if (isReg && !/^[a-z0-9._=\\-\\/]{{3,32}}$/.test(rawU.toLowerCase())) {{
+      ev.preventDefault();
+      showAlert('Tên đăng nhập chỉ được dùng chữ thường (a-z), số (0-9) và ký tự . _ -', uEl);
+      return;
+    }}
+    var pw = pEl.value || '';
+    if (!pw) {{
+      ev.preventDefault();
+      showAlert('Vui lòng nhập mật khẩu.', pEl);
+      return;
+    }}
+    if (pw.length < 6) {{
+      ev.preventDefault();
+      showAlert('Mật khẩu phải có ít nhất 6 ký tự.', pEl);
+      return;
+    }}
+    if (pw.length > 128) {{
+      ev.preventDefault();
+      showAlert('Mật khẩu không được vượt quá 128 ký tự.', pEl);
+      return;
+    }}
+    if (isReg) {{
+      if (cEl && !cEl.value) {{
+        ev.preventDefault();
+        showAlert('Vui lòng nhập lại mật khẩu xác nhận.', cEl);
+        return;
+      }}
+      if (cEl && pw !== cEl.value) {{
+        ev.preventDefault();
+        showAlert('Mật khẩu nhập lại không khớp.', cEl);
+        return;
+      }}
+      if (hasCaptcha && window.grecaptcha && captchaRendered) {{
+        var token = window.grecaptcha.getResponse(captchaWidgetId);
+        if (!token) {{
+          ev.preventDefault();
+          showAlert('Vui lòng tích xác nhận mã bảo mật reCAPTCHA.');
+          return;
+        }}
+      }}
+    }}
+    clearAlert();
+    setLoading(true);
+  }});
+}})();
 </script>
 </body>
 </html>"""
@@ -652,21 +1093,25 @@ class OAuthAuthorizeServlet(RestServlet):
             respond_with_html(
                 request,
                 400,
-                f"<!DOCTYPE html><html><meta charset='utf-8'><body><h3>Lỗi yêu cầu OAuth2</h3><p>{html.escape(err or '')}</p></body></html>",
+                _render_oauth_error_page(self.hs.hostname, err or ""),
             )
             return None
 
         reg_enabled = bool(self.hs.config.registration.enable_registration)
         captcha_enabled, site_key, _, captcha_configured = self._captcha_settings()
-        want_register = params["prompt"] == "create" and reg_enabled
-        mode = "register" if want_register else "login"
-        initial_user = _normalize_localpart(params["login_hint"], self.hs.hostname) if params["login_hint"] else ""
+        is_create_prompt = params["prompt"] == "create"
+        mode = "register" if is_create_prompt else "login"
+        initial_user = (
+            _normalize_localpart(params["login_hint"], self.hs.hostname)
+            if params["login_hint"]
+            else ""
+        )
 
         warn = ""
-        if params["prompt"] == "create" and not reg_enabled:
-            warn = "Máy chủ hiện chỉ cho phép đăng nhập bằng tài khoản đã được cấp."
-        elif want_register and captcha_enabled and not captcha_configured:
-            warn = "Máy chủ đang bật Captcha nhưng chưa cấu hình khóa reCAPTCHA."
+        if is_create_prompt and not reg_enabled:
+            warn = "Máy chủ hiện không mở tự đăng ký tài khoản mới. Vui lòng quay lại và đăng nhập bằng tài khoản đã được cấp."
+        elif is_create_prompt and reg_enabled and captcha_enabled and not captcha_configured:
+            warn = "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
 
         page = _render_authorize_page(
             server_name=self.hs.hostname,
@@ -687,7 +1132,7 @@ class OAuthAuthorizeServlet(RestServlet):
             respond_with_html(
                 request,
                 400,
-                f"<!DOCTYPE html><html><meta charset='utf-8'><body><h3>Lỗi yêu cầu OAuth2</h3><p>{html.escape(err or '')}</p></body></html>",
+                _render_oauth_error_page(self.hs.hostname, err or ""),
             )
             return None
 
@@ -720,6 +1165,9 @@ class OAuthAuthorizeServlet(RestServlet):
         if not localpart or not password:
             _render_err("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.")
             return None
+        if len(password) < 6 or len(password) > 128:
+            _render_err("Mật khẩu phải có độ dài từ 6 đến 128 ký tự.")
+            return None
 
         auth_handler = self.hs.get_auth_handler()
         reg_handler = self.hs.get_registration_handler()
@@ -729,10 +1177,10 @@ class OAuthAuthorizeServlet(RestServlet):
             if not reg_enabled:
                 _render_err("Máy chủ hiện đã đóng tự đăng ký tài khoản mới.")
                 return None
-            if len(password) < 6:
-                _render_err("Mật khẩu phải có ít nhất 6 ký tự.")
+            if len(localpart) < 3 or len(localpart) > 32:
+                _render_err("Tên đăng nhập phải có độ dài từ 3 đến 32 ký tự.")
                 return None
-            if password_confirm and password != password_confirm:
+            if password != password_confirm:
                 _render_err("Mật khẩu nhập lại không khớp.")
                 return None
             if captcha_enabled:
@@ -1042,48 +1490,110 @@ class OAuthAccountServlet(RestServlet):
 
     def _render(self, msg: str = "", ok: bool = False, username: str = "") -> str:
         esc = html.escape
-        banner = ""
-        if msg:
-            cls = "ok" if ok else "err"
-            banner = f'<div class="{cls}">{esc(msg)}</div>'
+        alert_cls = "alert-ok" if ok else "alert-err"
+        alert_icon = _OK_ICON_SVG if ok else _ALERT_ICON_SVG
+        hidden_cls = "" if msg else "hidden"
+        banner = f"""<div id="alert-box" class="alert {alert_cls} {hidden_cls}" role="alert" aria-live="assertive">
+      {alert_icon}
+      <div id="alert-text">{esc(msg)}</div>
+    </div>"""
         return f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>{esc(self.hs.hostname)} — Quản lý tài khoản</title>
-<style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-         background: #0f1419; color: #f1f5f9; display: flex; justify-content: center;
-         align-items: center; min-height: 100vh; margin: 0; padding: 16px; }}
-  .card {{ width: 100%; max-width: 400px; background: #182028; border: 1px solid #334155;
-           border-radius: 16px; padding: 22px 20px; }}
-  h1 {{ font-size: 19px; margin: 0 0 16px 0; text-align: center; }}
-  label {{ display: block; font-size: 13px; color: #94a3b8; margin-bottom: 5px; font-weight: 600; }}
-  input {{ width: 100%; box-sizing: border-box; padding: 11px 12px; margin-bottom: 13px;
-           border-radius: 10px; border: 1px solid #334155; background: transparent; color: #f1f5f9; font-size: 15px; }}
-  button {{ width: 100%; padding: 12px; border: none; border-radius: 10px; background: #0dbd8b;
-            color: #fff; font-weight: 700; font-size: 15px; cursor: pointer; }}
-  .err {{ background: #3b1219; border: 1px solid #7f1d1d; color: #fca5a5; padding: 10px 12px; border-radius: 10px; margin-bottom: 14px; font-size: 13.5px; }}
-  .ok  {{ background: #064e3b; border: 1px solid #059669; color: #a7f3d0; padding: 10px 12px; border-radius: 10px; margin-bottom: 14px; font-size: 13.5px; }}
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Quản lý tài khoản</title>
+<style>{_MATRIX_SHARED_CSS}</style>
 </head>
 <body>
-<div class="card">
-  <h1>Đổi mật khẩu tài khoản</h1>
-  {banner}
-  <form method="POST" action="/oauth2/account">
-    <label for="username">Tên đăng nhập</label>
-    <input type="text" id="username" name="username" value="{esc(username, True)}" autocapitalize="none" required>
-    <label for="old_password">Mật khẩu hiện tại</label>
-    <input type="password" id="old_password" name="old_password" required>
-    <label for="new_password">Mật khẩu mới</label>
-    <input type="password" id="new_password" name="new_password" required>
-    <label for="new_password_confirm">Nhập lại mật khẩu mới</label>
-    <input type="password" id="new_password_confirm" name="new_password_confirm" required>
-    <button type="submit">Cập nhật mật khẩu</button>
-  </form>
+<div class="shell">
+  <div class="card" id="acct-card">
+    <div class="top-loader" aria-hidden="true"></div>
+    <div class="brand">
+      <div class="matrix-mark">{_MATRIX_LOGO_SVG}</div>
+      <h1>Đổi mật khẩu</h1>
+      <p class="subtitle">Cập nhật mật khẩu tài khoản của bạn</p>
+    </div>
+    {banner}
+    <form id="acct-form" method="POST" action="/oauth2/account" novalidate>
+      <div class="field">
+        <label for="username">Tên đăng nhập</label>
+        <div class="input-box">
+          <input type="text" id="username" name="username"
+                 value="{esc(username, True)}" placeholder="Nhập tên đăng nhập"
+                 maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+        </div>
+      </div>
+      <div class="field">
+        <label for="old_password">Mật khẩu hiện tại</label>
+        <div class="input-box">
+          <input type="password" id="old_password" name="old_password" class="has-eye"
+                 placeholder="Nhập mật khẩu hiện tại" maxlength="128" autocomplete="current-password" required>
+          {_EYE_BUTTON_HTML}
+        </div>
+      </div>
+      <div class="field">
+        <label for="new_password">Mật khẩu mới</label>
+        <div class="input-box">
+          <input type="password" id="new_password" name="new_password" class="has-eye"
+                 placeholder="Từ 6–128 ký tự" maxlength="128" autocomplete="new-password" required>
+          {_EYE_BUTTON_HTML}
+        </div>
+      </div>
+      <div class="field">
+        <label for="new_password_confirm">Xác nhận mật khẩu mới</label>
+        <div class="input-box">
+          <input type="password" id="new_password_confirm" name="new_password_confirm" class="has-eye"
+                 placeholder="Nhập lại mật khẩu mới" maxlength="128" autocomplete="new-password" required>
+          {_EYE_BUTTON_HTML}
+        </div>
+      </div>
+      <button type="submit" id="submit-btn" class="submit-btn">
+        <span id="btn-spinner" class="spinner hidden" aria-hidden="true"></span>
+        <span id="btn-label">Cập nhật mật khẩu</span>
+      </button>
+    </form>
+  </div>
+  <div class="footer">Bảo mật theo giao thức Matrix &bull; OAuth 2.0</div>
 </div>
+<script>
+var isSubmitting = false;
+function togglePw(btn) {{
+  if (isSubmitting) return;
+  var input = btn.parentElement.querySelector('input');
+  if (!input) return;
+  var show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  btn.querySelector('.ic-eye').classList.toggle('hidden', show);
+  btn.querySelector('.ic-off').classList.toggle('hidden', !show);
+}}
+document.getElementById('acct-form').addEventListener('submit', function(ev) {{
+  if (isSubmitting) {{ ev.preventDefault(); return; }}
+  var u = document.getElementById('username');
+  var o = document.getElementById('old_password');
+  var n = document.getElementById('new_password');
+  var c = document.getElementById('new_password_confirm');
+  var box = document.getElementById('alert-box');
+  var txt = document.getElementById('alert-text');
+  function err(m, el) {{
+    ev.preventDefault();
+    box.className = 'alert alert-err';
+    txt.textContent = m;
+    if (el) {{ el.classList.add('is-invalid'); el.focus(); }}
+  }}
+  var uv = (u.value || '').trim();
+  if (!uv || uv.length < 2 || uv.length > 64) return err('Tên đăng nhập phải có độ dài từ 2 đến 64 ký tự.', u);
+  if (!o.value || o.value.length < 6) return err('Mật khẩu hiện tại phải có ít nhất 6 ký tự.', o);
+  if (!n.value || n.value.length < 6 || n.value.length > 128) return err('Mật khẩu mới phải có từ 6 đến 128 ký tự.', n);
+  if (n.value !== c.value) return err('Mật khẩu mới nhập lại không khớp.', c);
+  isSubmitting = true;
+  document.getElementById('acct-card').classList.add('is-loading');
+  document.getElementById('submit-btn').disabled = true;
+  document.querySelectorAll('#acct-form input').forEach(function(inp) {{ inp.setAttribute('readonly', 'readonly'); }});
+  document.getElementById('btn-spinner').classList.remove('hidden');
+  document.getElementById('btn-label').textContent = 'Đang cập nhật...';
+}});
+</script>
 </body>
 </html>"""
 
