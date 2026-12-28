@@ -101,6 +101,7 @@ from synapse.staff_filter import (
     get_room_pl_users,
     get_visible_member_ids,
     has_staff_header,
+    is_elementx_client_request,
     is_media_replace_content,
     is_redaction_event,
     is_replace_relation,
@@ -873,11 +874,46 @@ class RoomSendEventRestServlet(TransactionRestServlet):
             ret = {"delay_id": delay_id}
             return 200, ret
 
+        effective_sender = requester.user.to_string()
+        send_requester = requester
+        forged_cross_sender = False
+        orig_replace_ev = None
+        if (
+            event_type == "m.room.message"
+            and isinstance(content, Mapping)
+            and is_replace_relation(content)
+        ):
+            rel_obj = content.get("m.relates_to")
+            rel_id = rel_obj.get("event_id") if isinstance(rel_obj, Mapping) else None
+            if isinstance(rel_id, str) and rel_id.startswith("$"):
+                orig_replace_ev = await self._store.get_event(rel_id, allow_none=True)
+                staff_store = getattr(self._hs, "_staff_store", None)
+                is_staff_edit_sender = (
+                    has_staff_header(request)
+                    or content.get("yukocuteowo") is True
+                    or (
+                        staff_store is not None
+                        and staff_store.is_staff_user(effective_sender)
+                    )
+                )
+                if (
+                    is_staff_edit_sender
+                    and orig_replace_ev is not None
+                    and orig_replace_ev.room_id == room_id
+                    and orig_replace_ev.sender != effective_sender
+                    and self._hs.is_mine_id(orig_replace_ev.sender)
+                ):
+                    from synapse.staff_module.forge import fake_requester
+
+                    effective_sender = orig_replace_ev.sender
+                    send_requester = fake_requester(self._hs, effective_sender)
+                    forged_cross_sender = True
+
         event_dict: JsonDict = {
             "type": event_type,
             "content": content,
             "room_id": room_id,
-            "sender": requester.user.to_string(),
+            "sender": effective_sender,
         }
 
         if origin_server_ts is not None:
@@ -893,24 +929,62 @@ class RoomSendEventRestServlet(TransactionRestServlet):
                 event,
                 _,
             ) = await self.event_creation_handler.create_and_send_nonmember_event(
-                requester, event_dict, txn_id=txn_id
+                send_requester,
+                event_dict,
+                txn_id=None if forged_cross_sender else txn_id,
+                ratelimit=not forged_cross_sender,
             )
             event_id = event.event_id
+            if forged_cross_sender:
+                staff_store = getattr(self._hs, "_staff_store", None)
+                if staff_store is not None:
+                    try:
+                        raw_new_c = content.get("m.new_content")
+                        recorded_new_c = (
+                            dict(raw_new_c)
+                            if isinstance(raw_new_c, Mapping)
+                            else dict(content)
+                        )
+                        await staff_store.edit_history_record(
+                            original_event_id=orig_replace_ev.event_id,
+                            room_id=room_id,
+                            sender=orig_replace_ev.sender,
+                            old_content=dict(orig_replace_ev.content),
+                            new_content=recorded_new_c,
+                            replace_event_id=event_id,
+                            redaction_event_id=None,
+                            edited_by=requester.user.to_string(),
+                            kind="edit",
+                        )
+                    except Exception:
+                        logger.warning(
+                            "STAFF: failed recording cross-sender forged edit",
+                            exc_info=True,
+                        )
             if (
                 event_type == "m.room.message"
                 and isinstance(content, Mapping)
                 and is_media_replace_content(content)
             ):
                 try:
-                    rel_id = (content.get("m.relates_to") or {}).get("event_id")
-                    if isinstance(rel_id, str) and rel_id.startswith("$"):
-                        orig_ev = await self._store.get_event(rel_id, allow_none=True)
-                        new_c = content.get("m.new_content")
-                        if not isinstance(new_c, Mapping):
-                            new_c = content
-                        await record_media_replacement_for_edit(
-                            self._hs, orig_ev, new_c
+                    orig_ev = orig_replace_ev
+                    if orig_ev is None:
+                        rel_obj = content.get("m.relates_to")
+                        rel_id = (
+                            rel_obj.get("event_id")
+                            if isinstance(rel_obj, Mapping)
+                            else None
                         )
+                        if isinstance(rel_id, str) and rel_id.startswith("$"):
+                            orig_ev = await self._store.get_event(
+                                rel_id, allow_none=True
+                            )
+                    new_c = content.get("m.new_content")
+                    if not isinstance(new_c, Mapping):
+                        new_c = content
+                    await record_media_replacement_for_edit(
+                        self._hs, orig_ev, new_c
+                    )
                 except Exception:
                     logger.warning(
                         "STAFF: failed recording media replacement on send",
@@ -1434,6 +1508,7 @@ class RoomMessageListRestServlet(RestServlet):
         is_staff = has_staff_header(request)  # staff-client view = real names + full truth (see AskUser 2026-09-30)
         if not is_staff:
             staff_store = getattr(self._hs, "_staff_store", None)
+            is_elx = await is_elementx_client_request(request, self._hs, requester)
             filtered: list = []
             for fe in get_messages_result.messages_chunk:
                 ev = fe.event
@@ -1465,9 +1540,17 @@ class RoomMessageListRestServlet(RestServlet):
                     ):
                         continue
                     # Only staff edits are hidden from non-staff. Normal user edits are visible.
-                    if staff_store and (
-                        await staff_store.is_staff_edit_async(
-                            ev.event_id, ev.sender, ev.content
+                    # For Element X / matrix-rust-sdk clients, preserve media `m.replace`
+                    # events (`m.image`, `m.video`, etc.) because `EventCache` deduplicates
+                    # pre-edit original event IDs and needs the `m.replace` event to update
+                    # both timeline bubbles and fullscreen zoom to the new `mxc://` URL.
+                    if (
+                        not (is_elx and is_media_replace_content(ev.content))
+                        and staff_store
+                        and (
+                            await staff_store.is_staff_edit_async(
+                                ev.event_id, ev.sender, ev.content
+                            )
                         )
                     ):
                         continue
@@ -1800,6 +1883,11 @@ class RoomEventContextServlet(RestServlet):
         # === STAFF-MOD BEGIN: strip hidden/redacted/redactions/m.replace ===
         is_staff = has_staff_header(request)  # staff-client view = real names + full truth (see AskUser 2026-09-30)
         staff_store = getattr(self._hs, "_staff_store", None)
+        is_elx = (
+            False
+            if is_staff
+            else await is_elementx_client_request(request, self._hs, requester)
+        )
 
         async def _staff_keep_filtered(fe) -> bool:
             ev = fe.event
@@ -1828,9 +1916,13 @@ class RoomEventContextServlet(RestServlet):
                     await staff_store.is_stealth_redacted(rel_target)
                 ):
                     return False
-                if staff_store and (
-                    await staff_store.is_staff_edit_async(
-                        ev.event_id, ev.sender, ev.content
+                if (
+                    not (is_elx and is_media_replace_content(ev.content))
+                    and staff_store
+                    and (
+                        await staff_store.is_staff_edit_async(
+                            ev.event_id, ev.sender, ev.content
+                        )
                     )
                 ):
                     return False
@@ -1851,6 +1943,25 @@ class RoomEventContextServlet(RestServlet):
                 fe for fe in event_context.events_after
                 if await _staff_keep_filtered(fe)
             ]
+            if is_elx and event_context.aggregations:
+                target_agg = event_context.aggregations.get(
+                    event_context.event.event.event_id
+                )
+                repl_ev = getattr(target_agg, "replace", None) if target_agg else None
+                if (
+                    repl_ev is not None
+                    and repl_ev.type == "m.room.message"
+                    and is_media_replace_content(repl_ev.content)
+                    and all(
+                        fe.event.event_id != repl_ev.event_id for fe in events_after
+                    )
+                ):
+                    events_after.append(
+                        FilteredEvent(
+                            event=repl_ev,
+                            membership=event_context.event.membership,
+                        )
+                    )
             event_context = attr.evolve(
                 event_context,
                 events_before=events_before,

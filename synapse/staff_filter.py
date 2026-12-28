@@ -173,6 +173,49 @@ async def can_requester_contact_masked_user(
     return False
 
 
+async def is_elementx_client_request(
+    request: Any, hs: "HomeServer", requester: Optional["Requester"]
+) -> bool:
+    """Detect stock Element X / matrix-rust-sdk requests so pagination endpoints
+    (`/messages`, `/context`) preserve media `m.replace` events needed by
+    `matrix-rust-sdk`'s `EventCache` (which deduplicates pre-edit original event IDs)
+    while Element Classic keeps its existing clean history without `(edited)` badges."""
+    if has_staff_header(request):
+        return False
+    ua_raw = None
+    if request is not None and hasattr(request, "getHeader"):
+        try:
+            ua_raw = request.getHeader(b"User-Agent") or request.getHeader(
+                b"user-agent"
+            )
+        except Exception:
+            ua_raw = None
+    if ua_raw:
+        ua_str = (
+            ua_raw.decode("latin1", errors="ignore").lower()
+            if isinstance(ua_raw, bytes)
+            else str(ua_raw).lower()
+        )
+        if (
+            "element x" in ua_str
+            or "elementx" in ua_str
+            or "matrixrustsdk" in ua_str
+            or "matrix-rust-sdk" in ua_str
+        ):
+            return True
+        if "mozilla/" in ua_str or "element/1." in ua_str or "riot/" in ua_str:
+            return False
+    staff_store = getattr(hs, "_staff_store", None)
+    if staff_store is not None and requester is not None and getattr(requester, "device_id", None):
+        try:
+            return await staff_store.is_oauth2_device(
+                requester.user.to_string(), requester.device_id
+            )
+        except Exception:
+            return False
+    return False
+
+
 def is_hidden_state_event(event_type: str) -> bool:
     return event_type in HIDDEN_STATE_TYPES
 
@@ -430,7 +473,6 @@ async def filter_and_relocate_timeline_for_non_staff(
     timeline_events: List[Any],
     state_events: List[Any],
     num_live: Optional[int] = None,
-    drop_staff_media_replaces: bool = False,
 ) -> "tuple[List[Any], List[Any], Optional[int]]":
     """Filter timeline events for non-staff viewers and relocate hidden state events.
 
@@ -485,8 +527,6 @@ async def filter_and_relocate_timeline_for_non_staff(
             if rel_target and staff_store and (
                 await staff_store.is_stealth_redacted(rel_target)
             ):
-                continue
-            if drop_staff_media_replaces and is_media_replace_content(ev.content):
                 continue
 
         try:

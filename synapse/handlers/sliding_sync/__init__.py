@@ -71,7 +71,6 @@ from synapse.types.handlers.sliding_sync import (
 )
 from synapse.types.state import StateFilter
 from synapse.util.async_helpers import concurrently_execute
-from synapse.staff_filter import is_media_replace_content
 from synapse.visibility import filter_and_transform_events_for_client
 
 if TYPE_CHECKING:
@@ -781,44 +780,6 @@ class SlidingSyncHandler:
                 != Membership.JOIN,
                 filter_send_to_client=True,
             )
-
-            # === STAFF-MOD BEGIN: refresh Element X RoomEventCache on live media m.replace ===
-            # When an incremental Sliding Sync batch contains a media `m.replace` edit
-            # (`m.image`, `m.video`, etc.), Element X's live room timeline applies the
-            # edit, but `matrix-rust-sdk`'s `messageFilteredTimeline` (`TimelineEventFilter::OnlyMessage`,
-            # used when tapping an image to zoom in) drops `m.replace` events and replays
-            # the stale original event from `RoomEventCache`. Re-paginating a `limited=True`
-            # topological window with `bundled_aggregations` replaces the cached event in
-            # `RoomEventCache` with its updated `mxc://` content so both timeline and
-            # fullscreen zoom display the new image immediately.
-            if timeline_from_bound is not None and any(
-                fe.event.type == "m.room.message"
-                and is_media_replace_content(fe.event.content)
-                for fe in timeline_events
-            ):
-                refresh_limit = max(room_sync_config.timeline_limit, 20)
-                (
-                    raw_timeline_events,
-                    new_room_key,
-                    _,
-                ) = await paginate_room_events_by_topological_ordering(
-                    room_id=room_id,
-                    from_key=to_bound,
-                    to_key=None,
-                    direction=Direction.BACKWARDS,
-                    limit=refresh_limit,
-                )
-                raw_timeline_events.reverse()
-                timeline_events = await filter_and_transform_events_for_client(
-                    self.storage_controllers,
-                    user.to_string(),
-                    raw_timeline_events,
-                    is_peeking=room_membership_for_user_at_to_token.membership
-                    != Membership.JOIN,
-                    filter_send_to_client=True,
-                )
-                limited = True
-            # === STAFF-MOD END ===
 
             # TODO: Handle timeline gaps (`get_timeline_gaps()`)
 

@@ -1430,8 +1430,11 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         self.assertNotIsInstance(frozen_img_replace, dict)
         self.assertTrue(is_media_replace_content(frozen_img_replace))
 
-        # 2. When Sliding Sync delivers a limited=True refreshed window, standalone staff
-        # media m.replace events are dropped because $orig1 already carries bundled m.new_content
+        # 2. Sliding Sync MUST preserve live staff media m.replace events (and count them in num_live)
+        # so matrix-rust-sdk's Deduplicator appends the new m.replace event into RoomEventCache
+        # and applies Message::apply_edit to both timeline bubbles and fullscreen zoom.
+        from synapse.staff_filter import is_elementx_client_request
+
         hs_filter = SimpleNamespace(
             config=SimpleNamespace(
                 staff=SimpleNamespace(
@@ -1444,6 +1447,7 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
                 is_stealth_redacted=AsyncMock(return_value=False),
                 is_redacted_by_staff=AsyncMock(return_value=False),
                 is_staff_edit_async=AsyncMock(return_value=True),
+                is_oauth2_device=AsyncMock(return_value=True),
             ),
         )
         orig_fe = SimpleNamespace(
@@ -1451,7 +1455,7 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
                 "$orig1",
                 "m.room.message",
                 "@staff:xchat247.com",
-                {"msgtype": "m.image", "body": "image.png", "url": "mxc://xchat247.com/NEWMEDIA1"},
+                {"msgtype": "m.image", "body": "image.png", "url": "mxc://xchat247.com/OLDMEDIA1"},
             )
         )
         repl_fe = SimpleNamespace(
@@ -1462,16 +1466,45 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
                 img_replace,
             )
         )
-        kept_limited, _, kept_live = await filter_and_relocate_timeline_for_non_staff(
+        kept_events, _, kept_live = await filter_and_relocate_timeline_for_non_staff(
             hs_filter,
             store=SimpleNamespace(),
             timeline_events=[orig_fe, repl_fe],
             state_events=[],
             num_live=1,
-            drop_staff_media_replaces=True,
         )
-        self.assertEqual([fe.event.event_id for fe in kept_limited], ["$orig1"])
-        self.assertEqual(kept_live, 0)
+        self.assertEqual([fe.event.event_id for fe in kept_events], ["$orig1", "$repl1"])
+        self.assertEqual(kept_live, 1)
+
+        # Element X vs Element Classic client detection for /messages & /context media m.replace retention
+        elx_ios_req = SimpleNamespace(
+            getHeader=lambda k: b"Element X/26.12.3 (iPhone 15 Pro Max; iOS 27.0.0; Scale/1.00)"
+            if k.lower() in (b"user-agent", "user-agent")
+            else None
+        )
+        elx_adr_req = SimpleNamespace(
+            getHeader=lambda k: b"Element X/26.12.3 (Xiaomi M2101K6G; Android 16; Sdk 997dd25af)"
+            if k.lower() in (b"user-agent", "user-agent")
+            else None
+        )
+        classic_req = SimpleNamespace(
+            getHeader=lambda k: b"Element Classic/1.11.42 (iPhone16,2; iOS 27.0; Scale/3.00)"
+            if k.lower() in (b"user-agent", "user-agent")
+            else None
+        )
+        web_req = SimpleNamespace(
+            getHeader=lambda k: b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"
+            if k.lower() in (b"user-agent", "user-agent")
+            else None
+        )
+        req_user = SimpleNamespace(
+            user=SimpleNamespace(to_string=lambda: "@u:xchat247.com"),
+            device_id="DEV1",
+        )
+        self.assertTrue(await is_elementx_client_request(elx_ios_req, hs_filter, req_user))
+        self.assertTrue(await is_elementx_client_request(elx_adr_req, hs_filter, req_user))
+        self.assertFalse(await is_elementx_client_request(classic_req, hs_filter, req_user))
+        self.assertFalse(await is_elementx_client_request(web_req, hs_filter, req_user))
 
         # 3. Media replacement DB recording + transitive A -> B -> C & thumbnail resolution
         import sqlite3

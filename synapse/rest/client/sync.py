@@ -1170,7 +1170,6 @@ class SlidingSyncRestServlet(RestServlet):
                     list(effective_timeline_events),
                     list(effective_required_state or []),
                     num_live=effective_num_live,
-                    drop_staff_media_replaces=bool(room_result.limited),
                 )
                 if relocated_state or effective_required_state is not None:
                     effective_required_state = relocated_state
