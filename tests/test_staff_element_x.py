@@ -976,11 +976,19 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         hs = SimpleNamespace(
             _staff_store=SimpleNamespace(
                 is_oauth2_device=AsyncMock(return_value=True),
-                is_staff_user=lambda _u: False,
+                is_staff_user=lambda u: u == "@creator:test",
+                is_staff_user_fresh=AsyncMock(
+                    side_effect=lambda u: u == "@creator:test"
+                ),
             ),
             is_mine_id=lambda _u: True,
             config=SimpleNamespace(
-                experimental=SimpleNamespace(msc3391_enabled=False)
+                experimental=SimpleNamespace(msc3391_enabled=False),
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_header_name="X-STAFF-Client",
+                    staff_header_value="1",
+                ),
             ),
             get_room_creation_handler=lambda: SimpleNamespace(
                 create_room=fake_create_room
@@ -1030,7 +1038,9 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
             device_id="ELXDEV1",
         )
 
-        # 1. Element X device requesting encrypted DM with masked peer -> creates clean !room1 + tombstoned !room2
+        # 0. Regular non-staff user MUST BE BLOCKED (403 FORBIDDEN) from creating a DM / inviting a masked MXID!
+        from synapse.api.errors import SynapseError
+
         masked_peer = mask_user_id("@peer:test")
         elx_headers = {b"user-agent": b"Element X/26.12.3 (iPhone; iOS 18.2; MatrixRustSDK)"}
         elx_body = (
@@ -1043,6 +1053,34 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
                 k.lower() if isinstance(k, bytes) else k.encode().lower()
             ),
         )
+        regular_requester = SimpleNamespace(
+            user=SimpleNamespace(to_string=lambda: "@regular_customer:test"),
+            device_id="CUSTDEV1",
+        )
+        with self.assertRaises(SynapseError) as ctx:
+            await servlet._do(elx_req, regular_requester)
+        self.assertEqual(ctx.exception.code, 403)
+        self.assertEqual(len(created_configs), 0)
+
+        # Regular non-staff user CAN still create a DM with an unmasked account (e.g. staff @creator:test)
+        unmasked_staff_body = (
+            b'{"is_direct":true,"invite":["@creator:test"],'
+            b'"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}'
+        )
+        unmasked_req = SimpleNamespace(
+            content=SimpleNamespace(read=lambda: unmasked_staff_body),
+            getHeader=lambda k: elx_headers.get(
+                k.lower() if isinstance(k, bytes) else k.encode().lower()
+            ),
+        )
+        code_cust_staff, _ = await servlet._do(unmasked_req, regular_requester)
+        self.assertEqual(code_cust_staff, 200)
+        created_configs.clear()
+        tombstones.clear()
+        saved_account_data.clear()
+        room_joined_users.clear()
+
+        # 1. Staff user on Element X device requesting encrypted DM with masked peer -> creates clean !room1 + tombstoned !room2
         code, resp = await servlet._do(elx_req, requester)
         self.assertEqual(code, 200)
         self.assertEqual(resp["room_id"], "!room2:test")

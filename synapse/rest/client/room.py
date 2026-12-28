@@ -95,6 +95,7 @@ if TYPE_CHECKING:
 from synapse.staff_filter import (
     HIDDEN_STATE_TYPES,
     MEMBER_LIST_RESTRICTED,
+    can_requester_contact_masked_user,
     get_mask_suffix,
     get_room_pl_users,
     get_visible_member_ids,
@@ -286,7 +287,12 @@ class RoomCreateRestServlet(TransactionRestServlet):
     async def _do(
         self, request: SynapseRequest, requester: Requester
     ) -> tuple[int, JsonDict]:
-        room_config = self.get_room_config(request)
+        allow_masked_invites = await can_requester_contact_masked_user(
+            request, self._hs, requester
+        )
+        room_config = self.get_room_config(
+            request, allow_masked_invites=allow_masked_invites
+        )
 
         creation_content = room_config.get("creation_content")
         is_space = (
@@ -476,14 +482,42 @@ class RoomCreateRestServlet(TransactionRestServlet):
 
         return 200, {"room_id": room_id}
 
-    def get_room_config(self, request: Request) -> JsonDict:
+    def get_room_config(
+        self, request: Request, *, allow_masked_invites: bool = False
+    ) -> JsonDict:
         user_supplied_config = parse_json_object_from_request(request)
         if isinstance(user_supplied_config, dict):
             invites = user_supplied_config.get("invite")
             if isinstance(invites, list):
-                user_supplied_config["invite"] = [
-                    unmask_user_id(u) if isinstance(u, str) else u for u in invites
-                ]
+                resolved_invites = []
+                for u in invites:
+                    if isinstance(u, str):
+                        unmasked_u = unmask_user_id(u)
+                        if unmasked_u != u and not allow_masked_invites:
+                            raise SynapseError(
+                                403,
+                                "Không thể nhắn tin hoặc mời tài khoản này.",
+                                Codes.FORBIDDEN,
+                            )
+                        resolved_invites.append(unmasked_u)
+                    else:
+                        resolved_invites.append(u)
+                user_supplied_config["invite"] = resolved_invites
+
+            init_state = user_supplied_config.get("initial_state")
+            if isinstance(init_state, list):
+                for st in init_state:
+                    if isinstance(st, dict) and st.get("type") == "m.room.member":
+                        sk = st.get("state_key")
+                        if isinstance(sk, str):
+                            unmasked_sk = unmask_user_id(sk)
+                            if unmasked_sk != sk and not allow_masked_invites:
+                                raise SynapseError(
+                                    403,
+                                    "Không thể nhắn tin hoặc mời tài khoản này.",
+                                    Codes.FORBIDDEN,
+                                )
+                            st["state_key"] = unmasked_sk
 
             if has_staff_header(request):
                 # Non-DM rooms created by staff client default to history_visibility: "joined"
@@ -651,6 +685,7 @@ class RoomStateEventRestServlet(RestServlet):
         state_key: str,
         txn_id: str | None = None,
     ) -> tuple[int, JsonDict]:
+        raw_state_key = state_key
         state_key = unmask_user_id(state_key)
         requester = await self.auth.get_user_by_req(request, allow_guest=True)
 
@@ -658,6 +693,21 @@ class RoomStateEventRestServlet(RestServlet):
             set_tag("txn_id", txn_id)
 
         content = parse_json_object_from_request(request)
+
+        if (
+            event_type == EventTypes.Member
+            and raw_state_key != state_key
+            and isinstance(content, dict)
+            and content.get("membership") == "invite"
+            and not await can_requester_contact_masked_user(
+                request, self._hs, requester
+            )
+        ):
+            raise SynapseError(
+                403,
+                "Không thể mời tài khoản này.",
+                Codes.FORBIDDEN,
+            )
 
         is_requester_admin = await self.auth.is_server_admin(requester)
         if not is_requester_admin:
@@ -1819,6 +1869,7 @@ class RoomEventContextServlet(RestServlet):
 class RoomForgetRestServlet(TransactionRestServlet):
     def __init__(self, hs: "HomeServer"):
         super().__init__(hs)
+        self._hs = hs
         self.room_member_handler = hs.get_room_member_handler()
         self.auth = hs.get_auth()
 
@@ -1854,6 +1905,7 @@ class RoomMembershipRestServlet(TransactionRestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__(hs)
+        self._hs = hs
         self.room_member_handler = hs.get_room_member_handler()
         self._storage_controllers = hs.get_storage_controllers()
         self.auth = hs.get_auth()
@@ -1912,7 +1964,25 @@ class RoomMembershipRestServlet(TransactionRestServlet):
         target = requester.user
         if membership_action in ["invite", "ban", "unban", "kick"]:
             assert_params_in_dict(request_body, ["user_id"])
-            target = UserID.from_string(unmask_user_id(request_body["user_id"]))
+            raw_target_uid = request_body["user_id"]
+            unmasked_target_uid = (
+                unmask_user_id(raw_target_uid)
+                if isinstance(raw_target_uid, str)
+                else raw_target_uid
+            )
+            if (
+                membership_action == "invite"
+                and raw_target_uid != unmasked_target_uid
+                and not await can_requester_contact_masked_user(
+                    request, self._hs, requester
+                )
+            ):
+                raise SynapseError(
+                    403,
+                    "Không thể mời tài khoản này.",
+                    Codes.FORBIDDEN,
+                )
+            target = UserID.from_string(unmasked_target_uid)
 
         if membership_action == "invite":
             try:

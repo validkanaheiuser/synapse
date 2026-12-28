@@ -138,6 +138,40 @@ async def is_staff_request(
     return staff_store.is_staff_user(user_id)
 
 
+async def can_requester_contact_masked_user(
+    request: Optional["IRequest"],
+    hs: "HomeServer",
+    requester: Optional["Requester"],
+) -> bool:
+    """Return True only when requester is allowed to start a chat or send an
+    invite targeting a masked MXID (`unmask_user_id(target) != target`).
+
+    Regular non-staff users MUST NOT be able to DM or invite masked accounts;
+    only allowlisted staff users (via STAFF console or mobile Element X /
+    Element Classic) may contact masked accounts.
+    """
+    staff_cfg = getattr(getattr(hs, "config", None), "staff", None)
+    if staff_cfg is not None and not getattr(staff_cfg, "staff_enabled", True):
+        return True
+    if requester is None:
+        return False
+    if await is_staff_request(request, hs, requester):
+        return True
+    staff_store = getattr(hs, "_staff_store", None)
+    if staff_store is None:
+        return False
+    uid = requester.user.to_string()
+    try:
+        if staff_store.is_staff_user(uid):
+            return True
+        fresh_fn = getattr(staff_store, "is_staff_user_fresh", None)
+        if callable(fresh_fn) and await fresh_fn(uid):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def is_hidden_state_event(event_type: str) -> bool:
     return event_type in HIDDEN_STATE_TYPES
 
