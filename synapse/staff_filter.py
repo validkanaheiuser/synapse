@@ -203,7 +203,12 @@ async def is_elementx_client_request(
             or "matrix-rust-sdk" in ua_str
         ):
             return True
-        if "mozilla/" in ua_str or "element/1." in ua_str or "riot/" in ua_str:
+        if (
+            "element classic" in ua_str
+            or "mozilla/" in ua_str
+            or "element/1." in ua_str
+            or "riot/" in ua_str
+        ):
             return False
     staff_store = getattr(hs, "_staff_store", None)
     if staff_store is not None and requester is not None and getattr(requester, "device_id", None):
