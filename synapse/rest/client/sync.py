@@ -371,8 +371,12 @@ class SyncRestServlet(RestServlet):
         )
 
         joined = await self.encode_joined(
-            sync_config, sync_result.joined, time_now, serialize_options,
+            sync_config,
+            sync_result.joined,
+            time_now,
+            serialize_options,
             is_staff=is_staff,
+            next_batch=sync_result.next_batch,
         )
 
         invited = await self.encode_invited(
@@ -461,6 +465,7 @@ class SyncRestServlet(RestServlet):
         time_now: int,
         serialize_options: SerializeEventConfig,
         is_staff: bool = False,
+        next_batch: Optional[StreamToken] = None,
     ) -> JsonDict:
         """
         Encode the joined rooms in a sync result
@@ -482,6 +487,7 @@ class SyncRestServlet(RestServlet):
                 joined=True,
                 serialize_options=serialize_options,
                 is_staff=is_staff,
+                next_batch=next_batch,
             )
 
         return joined
@@ -628,6 +634,7 @@ class SyncRestServlet(RestServlet):
         joined: bool,
         serialize_options: SerializeEventConfig,
         is_staff: bool = False,
+        next_batch: Optional[StreamToken] = None,
     ) -> JsonDict:
         """
         Args:
@@ -660,23 +667,17 @@ class SyncRestServlet(RestServlet):
         force_classic_media_refresh = False
         refresh_prev_batch_token = room.timeline.prev_batch
         if not is_staff:
-            if not room.timeline.limited and any(
-                getattr(fe, "event", fe).type == "m.room.message"
-                and is_media_replace_content(getattr(fe, "event", fe).content)
-                for fe in timeline_events
-            ):
-                max_stream = max(
-                    (
-                        getattr(fe, "event", fe).internal_metadata.stream_ordering or 0
-                        for fe in room.timeline.events
-                    ),
-                    default=0,
+            if (
+                not room.timeline.limited
+                and next_batch is not None
+                and any(
+                    getattr(fe, "event", fe).type == "m.room.message"
+                    and is_media_replace_content(getattr(fe, "event", fe).content)
+                    for fe in timeline_events
                 )
-                if max_stream > 0:
-                    force_classic_media_refresh = True
-                    refresh_prev_batch_token = room.timeline.prev_batch.copy_and_replace(
-                        StreamKeyType.ROOM, RoomStreamToken(stream=max_stream)
-                    )
+            ):
+                force_classic_media_refresh = True
+                refresh_prev_batch_token = next_batch
 
             timeline_events, state_events, _ = (
                 await filter_and_relocate_timeline_for_non_staff(
