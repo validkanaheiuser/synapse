@@ -2267,17 +2267,31 @@ class StaffStore:
         redirect_uris: List[str],
         metadata: Dict[str, Any],
     ) -> None:
-        await self._db_pool.simple_insert(
-            table="staff_oauth2_clients",
-            values={
-                "client_id": client_id,
-                "client_name": client_name,
-                "redirect_uris_json": json.dumps(redirect_uris),
-                "metadata_json": json.dumps(metadata),
-                "created_ts": _now_ms(),
-            },
-            desc="staff_oauth2_client_create",
-        )
+        now = _now_ms()
+        stale_cutoff = now - (24 * 3600 * 1000)
+
+        def _txn(txn):
+            # Prune orphan DCR clients older than 24h that have no active auth codes or refresh tokens
+            txn.execute(
+                "DELETE FROM staff_oauth2_clients "
+                "WHERE created_ts < ? "
+                "AND NOT EXISTS (SELECT 1 FROM staff_oauth2_refresh_tokens r WHERE r.client_id = staff_oauth2_clients.client_id) "
+                "AND NOT EXISTS (SELECT 1 FROM staff_oauth2_codes c WHERE c.client_id = staff_oauth2_clients.client_id)",
+                (stale_cutoff,),
+            )
+            self._db_pool.simple_insert_txn(
+                txn,
+                table="staff_oauth2_clients",
+                values={
+                    "client_id": client_id,
+                    "client_name": client_name,
+                    "redirect_uris_json": json.dumps(redirect_uris),
+                    "metadata_json": json.dumps(metadata),
+                    "created_ts": now,
+                },
+            )
+
+        await self._db_pool.runInteraction("staff_oauth2_client_create", _txn)
 
     async def oauth2_client_get(self, client_id: str) -> Optional[Dict[str, Any]]:
         row = await self._db_pool.simple_select_one(

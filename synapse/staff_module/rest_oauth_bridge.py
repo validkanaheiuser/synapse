@@ -32,6 +32,7 @@ import base64
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import re
@@ -68,7 +69,10 @@ _MAX_POPUP_FAILS = 5  # max failed attempts inside a single popup session before
 _BROWSER_FALLBACK_REDIRECT = b"https://google.com"
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._=\-]{1,64}$")
 _ALLOWED_NATIVE_SCHEME_RE = re.compile(
-    r"^(?:io\.element\.[a-zA-Z0-9._\-]+|elementx):/"
+    r"^(?:io\.element\.android\.x(?:\.debug|\.nightly)?:/|elementx:/(?:callback)?)$"
+)
+_ALLOWED_UNIVERSAL_PATH_RE = re.compile(
+    r"^/oauth/(?:ios|android)/[A-Za-z0-9._\-]{3,96}$"
 )
 _NATIVE_SDK_UA_MARKERS = (
     "element x",
@@ -80,20 +84,32 @@ _NATIVE_SDK_UA_MARKERS = (
 )
 
 
-def _get_real_client_ip(request: "SynapseRequest") -> str:
-    """Extract real client IP behind Cloudflare / HAProxy."""
+def _parse_valid_ip(raw_val: Any) -> Optional[str]:
+    if not raw_val:
+        return None
+    s = (
+        raw_val.decode("ascii", errors="ignore")
+        if isinstance(raw_val, bytes)
+        else str(raw_val)
+    ).strip()
+    if not s:
+        return None
     try:
-        cf_ip = request.getHeader(b"CF-Connecting-IP") or request.getHeader(
-            b"cf-connecting-ip"
-        )
-        if cf_ip:
-            s = (
-                cf_ip.decode("ascii", errors="ignore")
-                if isinstance(cf_ip, bytes)
-                else str(cf_ip)
-            ).strip()
-            if s:
-                return s
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return None
+
+
+def _get_real_client_ip(request: "SynapseRequest") -> str:
+    """Extract verified client IP behind HAProxy / Cloudflare.
+    HAProxy strips untrusted `CF-Connecting-IP` when `!from_cf` and sets `X-Real-IP`
+    and `X-Forwarded-For` to the verified client IP."""
+    try:
+        xri = request.getHeader(b"X-Real-IP") or request.getHeader(b"x-real-ip")
+        ip = _parse_valid_ip(xri)
+        if ip:
+            return ip
+
         xff = request.getHeader(b"X-Forwarded-For") or request.getHeader(
             b"x-forwarded-for"
         )
@@ -103,12 +119,20 @@ def _get_real_client_ip(request: "SynapseRequest") -> str:
                 if isinstance(xff, bytes)
                 else str(xff)
             )
-            first = s.split(",", 1)[0].strip()
-            if first:
-                return first
-        ip = request.getClientIP()
+            ip = _parse_valid_ip(s.split(",", 1)[0])
+            if ip:
+                return ip
+
+        cf_ip = request.getHeader(b"CF-Connecting-IP") or request.getHeader(
+            b"cf-connecting-ip"
+        )
+        ip = _parse_valid_ip(cf_ip)
         if ip:
-            return str(ip)
+            return ip
+
+        ip = _parse_valid_ip(request.getClientIP())
+        if ip:
+            return ip
     except Exception:
         pass
     return "0.0.0.0"
@@ -576,21 +600,35 @@ def extract_device_id_from_scope(scope: str) -> Optional[str]:
 
 
 def is_valid_redirect_uri(uri: str) -> bool:
-    """Strictly validate Element X OAuth 2.0 redirect URIs — blocks arbitrary
-    external `https://attacker.example` open-redirect DCR registrations!"""
-    if not uri or not isinstance(uri, str) or "#" in uri or len(uri) > 256:
+    """Strictly validate Element X OAuth 2.0 redirect URIs per RFC 9700 —
+    prevents prefix-match (`http://localhost.evil.com`), `@` authority confusion,
+    path traversal (`..` / `%2e`), and wildcard scheme hijacking (`io.element.evil:/`)."""
+    if not uri or not isinstance(uri, str) or len(uri) > 256:
+        return False
+    if any(ch in uri for ch in ("#", "\\", "@", "\r", "\n", "\t", " ")):
         return False
     lower = uri.lower()
-    if lower.startswith(("javascript:", "data:", "vbscript:", "file:")):
+    if ".." in lower or "%2e" in lower or "%2f" in lower or "%5c" in lower:
         return False
-    # Element X iOS Universal Link callback
-    if lower.startswith("https://element.io/oauth/"):
-        return len(uri) > len("https://element.io/oauth/")
-    # Local loopback testing
-    if lower.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+
+    # 1. Official Element X Android / custom native URI schemes (exact match)
+    if _ALLOWED_NATIVE_SCHEME_RE.fullmatch(uri):
         return True
-    # Official Element X native mobile custom schemes (`io.element.android.x:/`, `elementx:/...`)
-    return bool(_ALLOWED_NATIVE_SCHEME_RE.match(uri))
+
+    # 2. Official Element X iOS Universal Link (`https://element.io/oauth/ios/<bundle_id>`)
+    try:
+        parsed = urllib.parse.urlsplit(uri)
+    except Exception:
+        return False
+    if (
+        parsed.scheme == "https"
+        and parsed.netloc == "element.io"
+        and not parsed.query
+        and not parsed.fragment
+        and bool(_ALLOWED_UNIVERSAL_PATH_RE.fullmatch(parsed.path))
+    ):
+        return True
+    return False
 
 
 def append_oauth_query_params(redirect_uri: str, params: Dict[str, str]) -> str:

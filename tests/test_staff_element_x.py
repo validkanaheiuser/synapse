@@ -649,8 +649,18 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
             verify_oauth_challenge_token,
         )
 
-        # Arbitrary third-party HTTPS phishing redirect URIs MUST be rejected
-        self.assertFalse(is_valid_redirect_uri("https://evil-phishing.example/oauth/cb"))
+        # Arbitrary third-party HTTPS, prefix-match, path-traversal, @ authority, and rogue schemes MUST be rejected
+        for bad_uri in (
+            "https://evil-phishing.example/oauth/cb",
+            "http://localhost.evil.com/cb",
+            "http://127.0.0.1.nip.io/cb",
+            "https://element.io/oauth/../../evil",
+            "https://element.io/oauth/%2e%2e/evil",
+            "https://element.io/oauth/@evil.com",
+            "https://element.io/oauth/ios/io.element.elementx?extra=1",
+            "io.element.evil:/",
+        ):
+            self.assertFalse(is_valid_redirect_uri(bad_uri), f"Should reject {bad_uri}")
 
         guard = _OAuthSecurityGuard()
         # Single-open popup burn: 1st load succeeds, 2nd load (copy-paste URL to browser) fails!
