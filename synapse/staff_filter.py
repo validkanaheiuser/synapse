@@ -11,6 +11,7 @@
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -244,13 +245,14 @@ def is_replace_relation(content: dict) -> bool:
     return rel.get("rel_type") == "m.replace"
 
 
-def is_media_replace_content(content: Optional[dict]) -> bool:
+def is_media_replace_content(content: Optional[Mapping[str, Any]]) -> bool:
     """Return True if `content` is an `m.replace` edit carrying media (`m.image`, etc.)
-    rather than a text edit or an empty stealth-redact edit."""
-    if not isinstance(content, dict) or not is_replace_relation(content):
+    rather than a text edit or an empty stealth-redact edit.
+    Note: Synapse freezes `EventBase.content` into `immutabledict` (`Mapping`, NOT `dict`)."""
+    if not isinstance(content, Mapping) or not is_replace_relation(content):
         return False
     new_c = content.get("m.new_content")
-    if isinstance(new_c, dict):
+    if isinstance(new_c, Mapping):
         msgtype = new_c.get("msgtype") or content.get("msgtype")
         has_url = bool(new_c.get("url") or new_c.get("file") or content.get("url") or content.get("file"))
     else:
@@ -275,13 +277,13 @@ def extract_local_mxc_media_id(mxc_url: Any, server_name: str) -> Optional[str]:
 async def record_media_replacement_for_edit(
     hs: "HomeServer",
     original_event: Any,
-    new_content: Optional[dict],
+    new_content: Optional[Mapping[str, Any]],
 ) -> None:
     """Record `old_media_id -> new_media_id` (including original `thumbnail_url`)
     in `staff_media_replacements` so any stale or cached `mxc://` download/thumbnail
     fetch on any worker serves the replacement media."""
     global _MEDIA_REPLACE_TABLE_READY
-    if original_event is None or not isinstance(new_content, dict):
+    if original_event is None or not isinstance(new_content, Mapping):
         return
     server_name = getattr(hs, "hostname", None)
     if not server_name:
@@ -291,14 +293,14 @@ async def record_media_replacement_for_edit(
         return
 
     orig_content = getattr(original_event, "content", None) or {}
-    if not isinstance(orig_content, dict):
+    if not isinstance(orig_content, Mapping):
         return
     old_ids: set[str] = set()
     orig_main_id = extract_local_mxc_media_id(orig_content.get("url"), server_name)
     if orig_main_id and orig_main_id != new_media_id:
         old_ids.add(orig_main_id)
     orig_info = orig_content.get("info")
-    if isinstance(orig_info, dict):
+    if isinstance(orig_info, Mapping):
         orig_thumb_id = extract_local_mxc_media_id(
             orig_info.get("thumbnail_url"), server_name
         )

@@ -24,6 +24,7 @@
 import copy
 import logging
 import re
+from collections.abc import Mapping
 from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Awaitable
@@ -897,7 +898,7 @@ class RoomSendEventRestServlet(TransactionRestServlet):
             event_id = event.event_id
             if (
                 event_type == "m.room.message"
-                and isinstance(content, dict)
+                and isinstance(content, Mapping)
                 and is_media_replace_content(content)
             ):
                 try:
@@ -905,7 +906,7 @@ class RoomSendEventRestServlet(TransactionRestServlet):
                     if isinstance(rel_id, str) and rel_id.startswith("$"):
                         orig_ev = await self._store.get_event(rel_id, allow_none=True)
                         new_c = content.get("m.new_content")
-                        if not isinstance(new_c, dict):
+                        if not isinstance(new_c, Mapping):
                             new_c = content
                         await record_media_replacement_for_edit(
                             self._hs, orig_ev, new_c

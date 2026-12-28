@@ -1407,6 +1407,29 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         self.assertFalse(is_media_replace_content(txt_replace))
         self.assertFalse(is_media_replace_content(stealth_empty))
 
+        # Must ALSO work on frozen Mapping objects (like Synapse's immutabledict, which is NOT a dict!)
+        from collections.abc import Mapping as _AbcMapping
+
+        class _FrozenMap(_AbcMapping):
+            def __init__(self, d):
+                self._d = {
+                    k: _FrozenMap(v) if isinstance(v, dict) else v
+                    for k, v in d.items()
+                }
+
+            def __getitem__(self, k):
+                return self._d[k]
+
+            def __iter__(self):
+                return iter(self._d)
+
+            def __len__(self):
+                return len(self._d)
+
+        frozen_img_replace = _FrozenMap(img_replace)
+        self.assertNotIsInstance(frozen_img_replace, dict)
+        self.assertTrue(is_media_replace_content(frozen_img_replace))
+
         # 2. When Sliding Sync delivers a limited=True refreshed window, standalone staff
         # media m.replace events are dropped because $orig1 already carries bundled m.new_content
         hs_filter = SimpleNamespace(
