@@ -56,7 +56,14 @@ from synapse.http.servlet import (
 from synapse.http.site import SynapseRequest
 from synapse.logging.opentracing import log_kv, set_tag, trace_with_opname
 from synapse.rest.admin.experimental_features import ExperimentalFeature
-from synapse.types import JsonDict, Requester, SlidingSyncStreamToken, StreamToken
+from synapse.types import (
+    JsonDict,
+    Requester,
+    RoomStreamToken,
+    SlidingSyncStreamToken,
+    StreamKeyType,
+    StreamToken,
+)
 from synapse.types.rest.client import SlidingSyncBody
 from synapse.util.caches.lrucache import LruCache
 from synapse.util.cancellation import cancellable
@@ -72,6 +79,7 @@ from synapse.staff_filter import (
     filter_and_relocate_timeline_for_non_staff,
     get_mask_suffix,
     get_room_pl_users,
+    is_media_replace_content,
     is_redaction_event,
     is_replace_relation,
     has_staff_header,
@@ -649,7 +657,27 @@ class SyncRestServlet(RestServlet):
         # redaction happened; the m.replace empty-edit that preceded the
         # redaction has already blanked the content client-side).
         # Normal user redactions are preserved so client displays "Tin nhắn đã bị xoá".
+        force_classic_media_refresh = False
+        refresh_prev_batch_token = room.timeline.prev_batch
         if not is_staff:
+            if not room.timeline.limited and any(
+                getattr(fe, "event", fe).type == "m.room.message"
+                and is_media_replace_content(getattr(fe, "event", fe).content)
+                for fe in timeline_events
+            ):
+                max_stream = max(
+                    (
+                        getattr(fe, "event", fe).internal_metadata.stream_ordering or 0
+                        for fe in room.timeline.events
+                    ),
+                    default=0,
+                )
+                if max_stream > 0:
+                    force_classic_media_refresh = True
+                    refresh_prev_batch_token = room.timeline.prev_batch.copy_and_replace(
+                        StreamKeyType.ROOM, RoomStreamToken(stream=max_stream)
+                    )
+
             timeline_events, state_events, _ = (
                 await filter_and_relocate_timeline_for_non_staff(
                     self.hs,
@@ -658,6 +686,23 @@ class SyncRestServlet(RestServlet):
                     list(state_events),
                 )
             )
+            if force_classic_media_refresh:
+                # Preserve any state events from the batch inside `state_events`
+                # and emit an empty `limited=True` timeline batch so Element Classic
+                # (iOS MXKRoomBubbleCellData / Android Epoxy / Web ImageBodyViewModel)
+                # resets its live timeline and back-paginates `/messages`, mounting a
+                # fresh image tile with the replaced `mxc://` URL.
+                merged_state = {(e.type, e.state_key): e for e in state_events}
+                for fe in timeline_events:
+                    ev = getattr(fe, "event", fe)
+                    try:
+                        ev_is_state = ev.is_state()
+                    except Exception:
+                        ev_is_state = getattr(ev, "state_key", None) is not None
+                    if ev_is_state:
+                        merged_state[(ev.type, ev.state_key)] = ev
+                state_events = list(merged_state.values())
+                timeline_events = []
         # === STAFF-MOD END ===
 
         for event in state_events:
@@ -705,8 +750,8 @@ class SyncRestServlet(RestServlet):
         result: JsonDict = {
             "timeline": {
                 "events": serialized_timeline,
-                "prev_batch": await room.timeline.prev_batch.to_string(self.store),
-                "limited": room.timeline.limited,
+                "prev_batch": await refresh_prev_batch_token.to_string(self.store),
+                "limited": True if force_classic_media_refresh else room.timeline.limited,
             },
             state_key_name: {"events": serialized_state},
             "account_data": {"events": account_data},
@@ -1124,6 +1169,7 @@ class SlidingSyncRestServlet(RestServlet):
                     list(effective_timeline_events),
                     list(effective_required_state or []),
                     num_live=effective_num_live,
+                    drop_staff_media_replaces=bool(room_result.limited),
                 )
                 if relocated_state or effective_required_state is not None:
                     effective_required_state = relocated_state

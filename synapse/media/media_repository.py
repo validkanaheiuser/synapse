@@ -70,6 +70,7 @@ from synapse.media.storage_provider import (
 )
 from synapse.media.thumbnailer import Thumbnailer, ThumbnailError
 from synapse.media.url_previewer import UrlPreviewer
+from synapse.staff_filter import resolve_replaced_local_media_id
 from synapse.storage.databases.main.media_repository import LocalMedia, RemoteMedia
 from synapse.types import UserID
 from synapse.util.async_helpers import Linearizer
@@ -540,6 +541,12 @@ class MediaRepository:
         Returns:
             Resolves once a response has successfully been written to request
         """
+        media_id, was_replaced = await resolve_replaced_local_media_id(
+            getattr(self.store, "db_pool", None), media_id
+        )
+        if was_replaced:
+            request.setHeader(b"Cache-Control", b"private, no-store, no-cache, max-age=0")
+
         media_info = await self.get_local_media_info(
             request, media_id, max_timeout_ms, bypass_quarantine=bypass_quarantine
         )
@@ -553,8 +560,8 @@ class MediaRepository:
         self.mark_recently_accessed(None, media_id)
 
         # Once we've checked auth we can return early if the media is cached on
-        # the client
-        if check_for_cached_entry_and_respond(request):
+        # the client (never return 304 for staff-replaced media IDs).
+        if not was_replaced and check_for_cached_entry_and_respond(request):
             return
 
         media_type = media_info.media_type

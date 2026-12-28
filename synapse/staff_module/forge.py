@@ -116,22 +116,40 @@ async def send_replace_edit_as(
     # The outer content carries a fallback body for clients that don't process
     # bundled aggregations.  Convention from MSC2676.
     msgtype = new_content.get("msgtype", "m.text")
-    fallback_body = new_content.get("body", "")
+    normalized_new = dict(new_content)
+    if msgtype == "m.image":
+        raw_body = normalized_new.get("body")
+        if isinstance(raw_body, str) and "." not in raw_body:
+            info_dict = normalized_new.get("info")
+            mime = (
+                info_dict.get("mimetype", "")
+                if isinstance(info_dict, dict)
+                else ""
+            )
+            ext = ".png" if "png" in str(mime).lower() else ".jpg"
+            normalized_new["body"] = f"{raw_body or 'image'}{ext}"
+
+    fallback_body = normalized_new.get("body", "")
     if fallback_body == "":
         outer_body = ""
-    elif fallback_body:
+    elif fallback_body and msgtype not in ("m.image", "m.video", "m.file", "m.audio"):
         outer_body = f"* {fallback_body}"
+    elif fallback_body:
+        outer_body = fallback_body
     else:
         outer_body = ""
     content: Dict[str, Any] = {
         "msgtype": msgtype,
         "body": outer_body,
-        "m.new_content": dict(new_content),
+        "m.new_content": normalized_new,
         "m.relates_to": {
             "rel_type": "m.replace",
             "event_id": original_event_id,
         },
     }
+    for media_key in ("url", "info", "file", "filename"):
+        if media_key in normalized_new:
+            content[media_key] = normalized_new[media_key]
     event = await send_event_as(
         hs,
         sender=sender,

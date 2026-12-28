@@ -166,6 +166,15 @@ class StaffStore:
                 "    elementx_last_ts BIGINT NOT NULL DEFAULT 0"
                 ")"
             )
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_media_replacements ("
+                "    old_media_id TEXT PRIMARY KEY,"
+                "    new_media_id TEXT NOT NULL,"
+                "    room_id TEXT,"
+                "    event_id TEXT,"
+                "    updated_ts BIGINT NOT NULL"
+                ")"
+            )
 
         try:
             await self._db_pool.runInteraction(

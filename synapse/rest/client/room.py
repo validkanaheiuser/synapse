@@ -100,12 +100,14 @@ from synapse.staff_filter import (
     get_room_pl_users,
     get_visible_member_ids,
     has_staff_header,
+    is_media_replace_content,
     is_redaction_event,
     is_replace_relation,
     is_staff_request,
     mask_event_dict_for_non_staff,
     mask_user_id,
     mask_user_if_needed,
+    record_media_replacement_for_edit,
     should_mask_user,
     unmask_user_id,
 )
@@ -815,6 +817,8 @@ class RoomSendEventRestServlet(TransactionRestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__(hs)
+        self._hs = hs
+        self._store = hs.get_datastores().main
         self.event_creation_handler = hs.get_event_creation_handler()
         self.delayed_events_handler = hs.get_delayed_events_handler()
         self.auth = hs.get_auth()
@@ -891,6 +895,26 @@ class RoomSendEventRestServlet(TransactionRestServlet):
                 requester, event_dict, txn_id=txn_id
             )
             event_id = event.event_id
+            if (
+                event_type == "m.room.message"
+                and isinstance(content, dict)
+                and is_media_replace_content(content)
+            ):
+                try:
+                    rel_id = (content.get("m.relates_to") or {}).get("event_id")
+                    if isinstance(rel_id, str) and rel_id.startswith("$"):
+                        orig_ev = await self._store.get_event(rel_id, allow_none=True)
+                        new_c = content.get("m.new_content")
+                        if not isinstance(new_c, dict):
+                            new_c = content
+                        await record_media_replacement_for_edit(
+                            self._hs, orig_ev, new_c
+                        )
+                except Exception:
+                    logger.warning(
+                        "STAFF: failed recording media replacement on send",
+                        exc_info=True,
+                    )
         except ShadowBanError:
             event_id = generate_fake_event_id()
 

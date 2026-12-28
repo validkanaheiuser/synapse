@@ -20,6 +20,8 @@ from synapse.api.errors import SynapseError
 from synapse.http.servlet import parse_json_object_from_request
 from synapse.types import JsonDict
 
+from synapse.staff_filter import record_media_replacement_for_edit
+
 from .forge import send_replace_edit_as
 from .rest_base import StaffRestServlet, staff_pattern
 
@@ -73,6 +75,8 @@ class StaffEditMessageServlet(StaffRestServlet):
             original_event_id=event_id,
             new_content=new_content,
         )
+
+        await record_media_replacement_for_edit(self.hs, original, new_content)
 
         await self.store.edit_history_record(
             original_event_id=event_id,

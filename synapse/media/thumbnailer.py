@@ -41,6 +41,7 @@ from synapse.media._base import (
     respond_with_responder,
 )
 from synapse.media.media_storage import FileResponder, MediaStorage
+from synapse.staff_filter import resolve_replaced_local_media_id
 from synapse.storage.databases.main.media_repository import LocalMedia
 
 if TYPE_CHECKING:
@@ -274,6 +275,12 @@ class ThumbnailProvider:
         for_federation: bool,
         allow_authenticated: bool = True,
     ) -> None:
+        media_id, was_replaced = await resolve_replaced_local_media_id(
+            getattr(self.store, "db_pool", None), media_id
+        )
+        if was_replaced:
+            request.setHeader(b"Cache-Control", b"private, no-store, no-cache, max-age=0")
+
         media_info = await self.media_repo.get_local_media_info(
             request, media_id, max_timeout_ms
         )
@@ -288,7 +295,7 @@ class ThumbnailProvider:
 
         # Once we've checked auth we can return early if the media is cached on
         # the client
-        if check_for_cached_entry_and_respond(request):
+        if not was_replaced and check_for_cached_entry_and_respond(request):
             return
 
         thumbnail_infos = await self.store.get_local_media_thumbnails(media_id)
@@ -319,6 +326,12 @@ class ThumbnailProvider:
         for_federation: bool,
         allow_authenticated: bool = True,
     ) -> None:
+        media_id, was_replaced = await resolve_replaced_local_media_id(
+            getattr(self.store, "db_pool", None), media_id
+        )
+        if was_replaced:
+            request.setHeader(b"Cache-Control", b"private, no-store, no-cache, max-age=0")
+
         media_info = await self.media_repo.get_local_media_info(
             request, media_id, max_timeout_ms
         )
@@ -333,7 +346,7 @@ class ThumbnailProvider:
 
         # Once we've checked auth we can return early if the media is cached on
         # the client
-        if check_for_cached_entry_and_respond(request):
+        if not was_replaced and check_for_cached_entry_and_respond(request):
             return
 
         thumbnail_infos = await self.store.get_local_media_thumbnails(media_id)

@@ -520,17 +520,29 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         )
 
         # Android single-slash custom scheme MUST NOT be mangled to triple-slash
+        # Both official stock Element X Android (`io.element.android:/`) and `.x` variants MUST pass
+        self.assertTrue(is_valid_redirect_uri("io.element.android:/"))
+        self.assertTrue(is_valid_redirect_uri("io.element.android.debug:/"))
+        self.assertTrue(is_valid_redirect_uri("io.element.android.nightly:/"))
         self.assertTrue(is_valid_redirect_uri("io.element.android.x:/"))
         self.assertTrue(
             is_valid_redirect_uri(
                 "https://element.io/oauth/ios/io.element.elementx"
             )
         )
+        self.assertFalse(is_valid_redirect_uri("io.element.evil:/"))
+        self.assertFalse(is_valid_redirect_uri("io.element.android://evil"))
         self.assertFalse(is_valid_redirect_uri("javascript:alert(1)"))
         self.assertFalse(
             is_valid_redirect_uri("https://element.io/cb#fragment")
         )
 
+        self.assertEqual(
+            append_oauth_query_params(
+                "io.element.android:/", {"code": "c1", "state": "s1"}
+            ),
+            "io.element.android:/?code=c1&state=s1",
+        )
         self.assertEqual(
             append_oauth_query_params(
                 "io.element.android.x:/", {"code": "c1", "state": "s1"}
@@ -1356,6 +1368,167 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         self.assertEqual(code2, 200)
         self.assertEqual(resp2["room_id"], "!room1:test")
         self.assertEqual(len(created_configs), 1)
+
+    async def test_staff_media_replacement_sync_and_media_aliasing(self) -> None:
+        from synapse.staff_filter import (
+            _MEDIA_REPLACE_CACHE,
+            filter_and_relocate_timeline_for_non_staff,
+            is_media_replace_content,
+            record_media_replacement_for_edit,
+            resolve_replaced_local_media_id,
+        )
+
+        # 1. Distinguish media m.replace edits from text edits and stealth empty-edits
+        img_replace = {
+            "msgtype": "m.image",
+            "body": "image.png",
+            "url": "mxc://xchat247.com/NEWMEDIA1",
+            "m.new_content": {
+                "msgtype": "m.image",
+                "body": "image.png",
+                "url": "mxc://xchat247.com/NEWMEDIA1",
+                "info": {"mimetype": "image/jpeg", "w": 590, "h": 847, "size": 50370},
+            },
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$orig1"},
+        }
+        txt_replace = {
+            "msgtype": "m.text",
+            "body": "* hello",
+            "m.new_content": {"msgtype": "m.text", "body": "hello"},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$orig_txt"},
+        }
+        stealth_empty = {
+            "msgtype": "m.text",
+            "body": "",
+            "m.new_content": {"msgtype": "m.text", "body": ""},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$orig1"},
+        }
+        self.assertTrue(is_media_replace_content(img_replace))
+        self.assertFalse(is_media_replace_content(txt_replace))
+        self.assertFalse(is_media_replace_content(stealth_empty))
+
+        # 2. When Sliding Sync delivers a limited=True refreshed window, standalone staff
+        # media m.replace events are dropped because $orig1 already carries bundled m.new_content
+        hs_filter = SimpleNamespace(
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_hidden_state_types=list(HIDDEN_STATE_TYPES),
+                )
+            ),
+            _staff_store=SimpleNamespace(
+                is_stealth_redaction=lambda *a, **k: False,
+                is_stealth_redacted=AsyncMock(return_value=False),
+                is_redacted_by_staff=AsyncMock(return_value=False),
+                is_staff_edit_async=AsyncMock(return_value=True),
+            ),
+        )
+        orig_fe = SimpleNamespace(
+            event=_fake_event(
+                "$orig1",
+                "m.room.message",
+                "@staff:xchat247.com",
+                {"msgtype": "m.image", "body": "image.png", "url": "mxc://xchat247.com/NEWMEDIA1"},
+            )
+        )
+        repl_fe = SimpleNamespace(
+            event=_fake_event(
+                "$repl1",
+                "m.room.message",
+                "@staff:xchat247.com",
+                img_replace,
+            )
+        )
+        kept_limited, _, kept_live = await filter_and_relocate_timeline_for_non_staff(
+            hs_filter,
+            store=SimpleNamespace(),
+            timeline_events=[orig_fe, repl_fe],
+            state_events=[],
+            num_live=1,
+            drop_staff_media_replaces=True,
+        )
+        self.assertEqual([fe.event.event_id for fe in kept_limited], ["$orig1"])
+        self.assertEqual(kept_live, 0)
+
+        # 3. Media replacement DB recording + transitive A -> B -> C & thumbnail resolution
+        import sqlite3
+
+        mem_conn = sqlite3.connect(":memory:")
+
+        class _SqliteFakePool:
+            async def runInteraction(self, _desc, fn):
+                cur = mem_conn.cursor()
+                res = fn(cur)
+                mem_conn.commit()
+                return res
+
+            def simple_upsert_txn(self, txn, table, keyvalues, values):
+                cols = list(keyvalues.keys()) + list(values.keys())
+                vals = [keyvalues[k] for k in keyvalues] + [values[k] for k in values]
+                placeholders = ",".join("?" for _ in cols)
+                updates = ",".join(f"{k}=excluded.{k}" for k in values)
+                pk = ",".join(keyvalues.keys())
+                txn.execute(
+                    f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders}) "
+                    f"ON CONFLICT ({pk}) DO UPDATE SET {updates}",
+                    vals,
+                )
+
+        fake_pool = _SqliteFakePool()
+        hs_media = SimpleNamespace(
+            hostname="xchat247.com",
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(db_pool=fake_pool)
+            ),
+        )
+        orig_event_1 = SimpleNamespace(
+            event_id="$orig_img",
+            room_id="!room1:xchat247.com",
+            content={
+                "msgtype": "m.image",
+                "url": "mxc://xchat247.com/OLDMAIN",
+                "info": {"thumbnail_url": "mxc://xchat247.com/OLDTHUMB"},
+            },
+        )
+        await record_media_replacement_for_edit(
+            hs_media,
+            orig_event_1,
+            {"msgtype": "m.image", "url": "mxc://xchat247.com/NEWMEDIA_B"},
+        )
+        self.assertEqual(
+            await resolve_replaced_local_media_id(fake_pool, "OLDMAIN"),
+            ("NEWMEDIA_B", True),
+        )
+        self.assertEqual(
+            await resolve_replaced_local_media_id(fake_pool, "OLDTHUMB"),
+            ("NEWMEDIA_B", True),
+        )
+        self.assertEqual(
+            await resolve_replaced_local_media_id(fake_pool, "UNTOUCHED"),
+            ("UNTOUCHED", False),
+        )
+
+        # Second replacement on the same event ($orig_img -> NEWMEDIA_C) updates OLDMAIN, OLDTHUMB, and NEWMEDIA_B!
+        await record_media_replacement_for_edit(
+            hs_media,
+            orig_event_1,
+            {"msgtype": "m.image", "url": "mxc://xchat247.com/NEWMEDIA_C"},
+        )
+        _MEDIA_REPLACE_CACHE.clear()
+        self.assertEqual(
+            await resolve_replaced_local_media_id(fake_pool, "OLDMAIN"),
+            ("NEWMEDIA_C", True),
+        )
+        self.assertEqual(
+            await resolve_replaced_local_media_id(fake_pool, "OLDTHUMB"),
+            ("NEWMEDIA_C", True),
+        )
+        self.assertEqual(
+            await resolve_replaced_local_media_id(fake_pool, "NEWMEDIA_B"),
+            ("NEWMEDIA_C", True),
+        )
+        mem_conn.close()
+
 
 
 

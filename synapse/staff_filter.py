@@ -234,9 +234,188 @@ def partition_timeline_for_relocation(
     return visible, relocate
 
 
+MEDIA_MSGTYPES = frozenset({"m.image", "m.video", "m.file", "m.audio"})
+_MEDIA_REPLACE_CACHE: dict[str, tuple[str, bool, float]] = {}
+_MEDIA_REPLACE_TABLE_READY = False
+
+
 def is_replace_relation(content: dict) -> bool:
     rel = (content or {}).get("m.relates_to") or {}
     return rel.get("rel_type") == "m.replace"
+
+
+def is_media_replace_content(content: Optional[dict]) -> bool:
+    """Return True if `content` is an `m.replace` edit carrying media (`m.image`, etc.)
+    rather than a text edit or an empty stealth-redact edit."""
+    if not isinstance(content, dict) or not is_replace_relation(content):
+        return False
+    new_c = content.get("m.new_content")
+    if isinstance(new_c, dict):
+        msgtype = new_c.get("msgtype") or content.get("msgtype")
+        has_url = bool(new_c.get("url") or new_c.get("file") or content.get("url") or content.get("file"))
+    else:
+        msgtype = content.get("msgtype")
+        has_url = bool(content.get("url") or content.get("file"))
+    return bool(msgtype in MEDIA_MSGTYPES and has_url)
+
+
+def extract_local_mxc_media_id(mxc_url: Any, server_name: str) -> Optional[str]:
+    if not isinstance(mxc_url, str) or not mxc_url.startswith("mxc://"):
+        return None
+    rest = mxc_url[6:]
+    if "/" not in rest:
+        return None
+    host, media_id = rest.split("/", 1)
+    media_id = media_id.split("?", 1)[0].split("#", 1)[0].strip()
+    if host != server_name or not media_id or "/" in media_id:
+        return None
+    return media_id
+
+
+async def record_media_replacement_for_edit(
+    hs: "HomeServer",
+    original_event: Any,
+    new_content: Optional[dict],
+) -> None:
+    """Record `old_media_id -> new_media_id` (including original `thumbnail_url`)
+    in `staff_media_replacements` so any stale or cached `mxc://` download/thumbnail
+    fetch on any worker serves the replacement media."""
+    global _MEDIA_REPLACE_TABLE_READY
+    if original_event is None or not isinstance(new_content, dict):
+        return
+    server_name = getattr(hs, "hostname", None)
+    if not server_name:
+        return
+    new_media_id = extract_local_mxc_media_id(new_content.get("url"), server_name)
+    if not new_media_id:
+        return
+
+    orig_content = getattr(original_event, "content", None) or {}
+    if not isinstance(orig_content, dict):
+        return
+    old_ids: set[str] = set()
+    orig_main_id = extract_local_mxc_media_id(orig_content.get("url"), server_name)
+    if orig_main_id and orig_main_id != new_media_id:
+        old_ids.add(orig_main_id)
+    orig_info = orig_content.get("info")
+    if isinstance(orig_info, dict):
+        orig_thumb_id = extract_local_mxc_media_id(
+            orig_info.get("thumbnail_url"), server_name
+        )
+        if orig_thumb_id and orig_thumb_id != new_media_id:
+            old_ids.add(orig_thumb_id)
+
+    # Also check if original_event was previously edited so prior intermediate media IDs
+    # are transitively updated to `new_media_id` as well.
+    if not old_ids and not getattr(original_event, "event_id", None):
+        return
+
+    try:
+        db_pool = hs.get_datastores().main.db_pool
+    except Exception:
+        return
+
+    import time as _time
+
+    now_ms = int(_time.time() * 1000)
+    room_id = getattr(original_event, "room_id", None)
+    event_id = getattr(original_event, "event_id", None)
+
+    def _upsert_txn(txn: Any) -> None:
+        global _MEDIA_REPLACE_TABLE_READY
+        if not _MEDIA_REPLACE_TABLE_READY:
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_media_replacements ("
+                "    old_media_id TEXT PRIMARY KEY,"
+                "    new_media_id TEXT NOT NULL,"
+                "    room_id TEXT,"
+                "    event_id TEXT,"
+                "    updated_ts BIGINT NOT NULL"
+                ")"
+            )
+            _MEDIA_REPLACE_TABLE_READY = True
+
+        # Find any media IDs already pointing to an edit of this same event_id
+        if event_id:
+            txn.execute(
+                "SELECT old_media_id, new_media_id FROM staff_media_replacements WHERE event_id = ?",
+                (event_id,),
+            )
+            for prev_old, prev_new in txn.fetchall():
+                if prev_old and prev_old != new_media_id:
+                    old_ids.add(prev_old)
+                if prev_new and prev_new != new_media_id:
+                    old_ids.add(prev_new)
+
+        for oid in old_ids:
+            if oid == new_media_id:
+                continue
+            db_pool.simple_upsert_txn(
+                txn,
+                table="staff_media_replacements",
+                keyvalues={"old_media_id": oid},
+                values={
+                    "new_media_id": new_media_id,
+                    "room_id": room_id,
+                    "event_id": event_id,
+                    "updated_ts": now_ms,
+                },
+            )
+            txn.execute(
+                "UPDATE staff_media_replacements SET new_media_id = ?, updated_ts = ? "
+                "WHERE new_media_id = ? AND old_media_id != ?",
+                (new_media_id, now_ms, oid, new_media_id),
+            )
+
+    try:
+        await db_pool.runInteraction("staff_record_media_replacement", _upsert_txn)
+        _MEDIA_REPLACE_CACHE.clear()
+    except Exception:
+        logger.warning("STAFF: failed recording media replacement", exc_info=True)
+
+
+async def resolve_replaced_local_media_id(
+    db_pool: Any, media_id: str
+) -> "tuple[str, bool]":
+    """Resolve `media_id` through `staff_media_replacements` with a 2s worker-local cache.
+    Returns `(effective_media_id, was_replaced)`."""
+    if not media_id or db_pool is None:
+        return media_id, False
+
+    import time as _time
+
+    now_mono = _time.monotonic()
+    cached = _MEDIA_REPLACE_CACHE.get(media_id)
+    if cached is not None and cached[2] > now_mono:
+        return cached[0], cached[1]
+
+    def _lookup_txn(txn: Any) -> str:
+        cur = media_id
+        seen = {cur}
+        for _ in range(4):
+            txn.execute(
+                "SELECT new_media_id FROM staff_media_replacements WHERE old_media_id = ?",
+                (cur,),
+            )
+            row = txn.fetchone()
+            if not row or not row[0] or row[0] in seen:
+                break
+            cur = row[0]
+            seen.add(cur)
+        return cur
+
+    try:
+        resolved = await db_pool.runInteraction(
+            "staff_resolve_media_replacement", _lookup_txn
+        )
+    except Exception:
+        return media_id, False
+
+    was_replaced = resolved != media_id
+    if len(_MEDIA_REPLACE_CACHE) > 4096:
+        _MEDIA_REPLACE_CACHE.clear()
+    _MEDIA_REPLACE_CACHE[media_id] = (resolved, was_replaced, now_mono + 2.0)
+    return resolved, was_replaced
 
 
 def is_redaction_event(event_type: str) -> bool:
@@ -249,6 +428,7 @@ async def filter_and_relocate_timeline_for_non_staff(
     timeline_events: List[Any],
     state_events: List[Any],
     num_live: Optional[int] = None,
+    drop_staff_media_replaces: bool = False,
 ) -> "tuple[List[Any], List[Any], Optional[int]]":
     """Filter timeline events for non-staff viewers and relocate hidden state events.
 
@@ -302,6 +482,13 @@ async def filter_and_relocate_timeline_for_non_staff(
             rel_target = rel.get("event_id")
             if rel_target and staff_store and (
                 await staff_store.is_stealth_redacted(rel_target)
+            ):
+                continue
+            if (
+                drop_staff_media_replaces
+                and is_media_replace_content(ev.content)
+                and staff_store
+                and await staff_store.is_staff_edit_async(ev.event_id, ev.sender)
             ):
                 continue
 

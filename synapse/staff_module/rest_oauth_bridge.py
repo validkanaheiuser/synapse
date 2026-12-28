@@ -69,7 +69,7 @@ _MAX_POPUP_FAILS = 5  # max failed attempts inside a single popup session before
 _BROWSER_FALLBACK_REDIRECT = b"https://google.com"
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._=\-]{1,64}$")
 _ALLOWED_NATIVE_SCHEME_RE = re.compile(
-    r"^(?:io\.element\.android\.x(?:\.debug|\.nightly)?:/|elementx:/(?:callback)?)$"
+    r"^(?:io\.element\.android(?:\.x)?(?:\.debug|\.nightly)?:/|elementx:/(?:callback)?)$"
 )
 _ALLOWED_UNIVERSAL_PATH_RE = re.compile(
     r"^/oauth/(?:ios|android)/[A-Za-z0-9._\-]{3,96}$"
