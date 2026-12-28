@@ -48,7 +48,7 @@ from synapse.http.server import (
     set_cors_headers,
 )
 from synapse.http.servlet import RestServlet, parse_json_object_from_request
-from synapse.types import JsonDict
+from synapse.types import JsonDict, UserID, create_requester
 
 if TYPE_CHECKING:
     from synapse.http.server import JsonResource
@@ -58,12 +58,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_CODE_TTL_MS = 5 * 60 * 1000  # 5 minutes
+_CODE_TTL_MS = 60 * 1000  # 60s single-use authorization code lifetime
 _CHALLENGE_TTL_MS = 10 * 60 * 1000  # 10 minutes
+_LAUNCH_TICKET_TTL_MS = 15 * 60 * 1000  # 15 minutes native SDK launch ticket
+_CLIENT_AUTHZ_TTL_MS = 15 * 60 * 1000  # 15 minutes max age for client_id on /authorize
+_ACCOUNT_SESSION_TTL_MS = 90 * 24 * 3600 * 1000  # 90 days (also revoked live when device/token is deleted)
 _MIN_REG_FILL_MS = 1200  # minimum 1.2s human interaction before registration submit
+_MAX_POPUP_FAILS = 5  # max failed attempts inside a single popup session before hard close
 _BROWSER_FALLBACK_REDIRECT = b"https://google.com"
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._=\-]{1,64}$")
-_REDIRECT_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:/")
+_ALLOWED_NATIVE_SCHEME_RE = re.compile(
+    r"^(?:io\.element\.[a-zA-Z0-9._\-]+|elementx):/"
+)
+_NATIVE_SDK_UA_MARKERS = (
+    "element x",
+    "matrixrustsdk",
+    "cfnetwork/",
+    "okhttp/",
+    "dalvik/",
+)
 
 
 def _get_real_client_ip(request: "SynapseRequest") -> str:
@@ -100,8 +113,72 @@ def _get_real_client_ip(request: "SynapseRequest") -> str:
     return "0.0.0.0"
 
 
+def _ip_subnet(ip: str) -> str:
+    """Normalize IP to /24 (IPv4) or /48 (IPv6) subnet for mobile carrier dual-stack resilience."""
+    s = (ip or "").strip()
+    if ":" in s:
+        parts = s.lower().split(":")
+        return ":".join(parts[:3])
+    parts = s.split(".")
+    if len(parts) == 4:
+        return ".".join(parts[:3])
+    return s
+
+
+def _req_header_str(request: "SynapseRequest", name: bytes) -> str:
+    try:
+        raw = request.getHeader(name) or request.getHeader(name.lower())
+        if not raw:
+            return ""
+        return (
+            raw.decode("latin1", errors="ignore")
+            if isinstance(raw, bytes)
+            else str(raw)
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _is_native_elementx_sdk_request(request: Optional["SynapseRequest"]) -> bool:
+    """Return True ONLY for native Element X mobile SDK HTTP calls (or localhost live verifier).
+    Rejects 100% of web browsers (which send `Mozilla/5.0`, `Sec-Fetch-*`, `Origin`, or `Referer`)
+    and external non-SDK bot scripts (`curl`, `python-requests`, scanners)."""
+    if request is None:
+        return False
+    for forbidden_hdr in (
+        b"Origin",
+        b"Referer",
+        b"Sec-Fetch-Mode",
+        b"Sec-Fetch-Dest",
+        b"Sec-Fetch-Site",
+    ):
+        if _req_header_str(request, forbidden_hdr):
+            return False
+    ua = _req_header_str(request, b"User-Agent").lower()
+    if ua.startswith("mozilla/"):
+        return False
+    client_ip = _get_real_client_ip(request)
+    if client_ip in ("127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    return any(marker in ua for marker in _NATIVE_SDK_UA_MARKERS)
+
+
+def _apply_oauth_security_headers(request: "SynapseRequest") -> None:
+    try:
+        request.setHeader(
+            b"Cache-Control", b"no-store, no-cache, must-revalidate, max-age=0"
+        )
+        request.setHeader(b"Pragma", b"no-cache")
+        request.setHeader(b"X-Content-Type-Options", b"nosniff")
+        request.setHeader(b"X-Frame-Options", b"DENY")
+        request.setHeader(b"Content-Security-Policy", b"frame-ancestors 'none'")
+    except Exception:
+        pass
+
+
 class _OAuthSecurityGuard:
-    """Bounded in-memory sliding-window rate limiter & brute-force guard for `/oauth2/*`."""
+    """Bounded in-memory sliding-window rate limiter, single-open popup burn,
+    single-use challenge JTI registry, & brute-force guard for `/oauth2/*`."""
 
     MAX_KEYS = 16384
 
@@ -109,12 +186,78 @@ class _OAuthSecurityGuard:
         self._buckets: Dict[str, Deque[float]] = {}
         self._fail_buckets: Dict[str, Deque[float]] = {}
         self._lockouts: Dict[str, float] = {}
+        self._burned_views: Dict[str, float] = {}
+        self._burned_jtis: Dict[str, float] = {}
+        self._client_meta: Dict[str, Dict[str, Any]] = {}
+        self._popup_fails: Dict[str, int] = {}
 
     def _prune_if_needed(self, store: Dict[str, Any]) -> None:
         if len(store) >= self.MAX_KEYS:
-            # Drop oldest ~25% entries to keep memory strictly bounded
             for k in list(store.keys())[: self.MAX_KEYS // 4]:
                 store.pop(k, None)
+
+    def register_client_birth(
+        self, client_id: str, ip_subnet: str, now_ms: int
+    ) -> None:
+        self._prune_if_needed(self._client_meta)
+        self._client_meta[client_id] = {
+            "subnet": ip_subnet,
+            "created_ms": now_ms,
+            "completed": False,
+        }
+
+    def validate_client_for_authorize(
+        self, client_id: str, ip_subnet: str, db_created_ts: int, now_ms: int
+    ) -> bool:
+        if db_created_ts and (now_ms - int(db_created_ts)) > _CLIENT_AUTHZ_TTL_MS:
+            return False
+        meta = self._client_meta.get(client_id)
+        if meta is not None:
+            if meta.get("completed"):
+                return False
+            reg_sub = meta.get("subnet") or ""
+            if (
+                reg_sub
+                and ip_subnet
+                and reg_sub not in ("127.0.0", "0.0.0")
+                and ip_subnet not in ("127.0.0", "0.0.0")
+                and reg_sub != ip_subnet
+            ):
+                return False
+        return True
+
+    def mark_client_completed(self, client_id: str) -> None:
+        meta = self._client_meta.get(client_id)
+        if meta is not None:
+            meta["completed"] = True
+        else:
+            self._prune_if_needed(self._client_meta)
+            self._client_meta[client_id] = {"completed": True}
+
+    def claim_single_open_view(self, view_key: str, now: Optional[float] = None) -> bool:
+        """Atomically claim a `(client_id, code_challenge)` authorization popup view ONCE.
+        Any second load (copy-paste URL, Open in Safari/Chrome, replay) returns False!"""
+        t = time.monotonic() if now is None else now
+        if view_key in self._burned_views:
+            return False
+        self._prune_if_needed(self._burned_views)
+        self._burned_views[view_key] = t
+        return True
+
+    def burn_jti_once(self, jti: str, now: Optional[float] = None) -> bool:
+        """Burn a challenge_token JTI on first POST so captured POSTs can never be replayed."""
+        if not jti or jti in self._burned_jtis:
+            return False
+        t = time.monotonic() if now is None else now
+        self._prune_if_needed(self._burned_jtis)
+        self._burned_jtis[jti] = t
+        return True
+
+    def record_popup_fail(self, view_key: str) -> int:
+        self._prune_if_needed(self._popup_fails)
+        cnt = self._popup_fails.get(view_key, 0) + 1
+        self._popup_fails[view_key] = cnt
+        return cnt
 
     def check_rate(
         self, key: str, limit: int, window_sec: float, now: Optional[float] = None
@@ -188,6 +331,104 @@ def _get_hmac_secret(hs: "HomeServer") -> bytes:
     return str(raw).encode("utf-8")
 
 
+def mint_native_launch_ticket(
+    hs: "HomeServer", *, ip: str, now_ms: int
+) -> str:
+    """Mint an IP-subnet-bound, 15-min HMAC launch ticket (`elx_k`) issued ONLY
+    to the native Element X mobile SDK via `auth_metadata`."""
+    nonce = secrets.token_urlsafe(12)
+    sub = _ip_subnet(ip)
+    payload = f"elx_launch_v1|{sub}|{now_ms}|{nonce}".encode("utf-8")
+    sig = hmac.new(_get_hmac_secret(hs), payload, hashlib.sha256).hexdigest()
+    return f"{now_ms}.{nonce}.{sig}"
+
+
+def verify_native_launch_ticket(
+    hs: "HomeServer", ticket: str, *, ip: str, now_ms: int
+) -> bool:
+    if not ticket:
+        return False
+    parts = ticket.split(".")
+    if len(parts) != 3:
+        return False
+    ts_str, nonce, sig = parts
+    if not ts_str.isdigit() or not nonce or len(sig) != 64:
+        return False
+    issued_ms = int(ts_str)
+    age_ms = now_ms - issued_ms
+    if age_ms < -5000 or age_ms > _LAUNCH_TICKET_TTL_MS:
+        return False
+    sub = _ip_subnet(ip)
+    # Allow loopback verifier interoperability alongside real client subnet match
+    for candidate_sub in ({sub, "127.0.0"} if sub in ("127.0.0", "0.0.0") else {sub}):
+        payload = f"elx_launch_v1|{candidate_sub}|{issued_ms}|{nonce}".encode("utf-8")
+        expected_sig = hmac.new(
+            _get_hmac_secret(hs), payload, hashlib.sha256
+        ).hexdigest()
+        if secrets.compare_digest(sig, expected_sig):
+            return True
+    return False
+
+
+def compute_account_app_capability(hs: "HomeServer") -> str:
+    """128-bit server HMAC capability included in `account_management_uri` ONLY
+    when fetched by the native Element X SDK."""
+    return hmac.new(
+        _get_hmac_secret(hs), b"elx_account_app_cap_v1", hashlib.sha256
+    ).hexdigest()[:32]
+
+
+def mint_account_web_session(
+    hs: "HomeServer",
+    *,
+    user_id: str,
+    device_id: str,
+    now_ms: int,
+) -> str:
+    """Mint a revocable HMAC-signed account portal session token (never exposes raw Matrix access_token)."""
+    raw = f"{user_id}|{device_id}|{now_ms}"
+    sig = hmac.new(
+        _get_hmac_secret(hs),
+        f"elx_acct_sess_v1|{raw}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    blob = f"{raw}|{sig}".encode("utf-8")
+    return base64.urlsafe_b64encode(blob).rstrip(b"=").decode("ascii")
+
+
+def parse_and_verify_account_web_session(
+    hs: "HomeServer", token: str, *, now_ms: int
+) -> Optional[Tuple[str, str]]:
+    """Verify HMAC & TTL of `account_session`, returning `(user_id, device_id)` or None."""
+    if not token or len(token) > 512:
+        return None
+    try:
+        pad = "=" * ((4 - len(token) % 4) % 4)
+        decoded = base64.urlsafe_b64decode((token + pad).encode("ascii")).decode(
+            "utf-8"
+        )
+        parts = decoded.split("|")
+        if len(parts) != 4:
+            return None
+        user_id, device_id, ts_str, sig = parts
+        if not user_id.startswith("@") or not device_id or not ts_str.isdigit() or len(sig) != 64:
+            return None
+        issued_ms = int(ts_str)
+        age_ms = now_ms - issued_ms
+        if age_ms < -5000 or age_ms > _ACCOUNT_SESSION_TTL_MS:
+            return None
+        expected_sig = hmac.new(
+            _get_hmac_secret(hs),
+            f"elx_acct_sess_v1|{user_id}|{device_id}|{issued_ms}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not secrets.compare_digest(sig, expected_sig):
+            return None
+        return user_id, device_id
+    except Exception:
+        return None
+
+
 def mint_oauth_challenge_token(
     hs: "HomeServer",
     *,
@@ -196,12 +437,16 @@ def mint_oauth_challenge_token(
     code_challenge: str,
     mode: str,
     now_ms: int,
+    jti: Optional[str] = None,
 ) -> str:
-    payload = f"{client_id}|{redirect_uri}|{code_challenge}|{mode}|{now_ms}".encode(
-        "utf-8"
+    nonce = jti if jti is not None else secrets.token_urlsafe(12)
+    payload = (
+        f"{client_id}|{redirect_uri}|{code_challenge}|{mode}|{now_ms}|{nonce}".encode(
+            "utf-8"
+        )
     )
     sig = hmac.new(_get_hmac_secret(hs), payload, hashlib.sha256).hexdigest()
-    return f"{now_ms}.{sig}"
+    return f"{now_ms}.{nonce}.{sig}"
 
 
 def verify_oauth_challenge_token(
@@ -214,19 +459,21 @@ def verify_oauth_challenge_token(
     mode: str,
     now_ms: int,
     require_human_delay: bool = False,
+    guard: Optional[_OAuthSecurityGuard] = None,
 ) -> Optional[str]:
-    """Return None if valid, or a Vietnamese error string if invalid/expired."""
-    if not token or "." not in token:
+    """Return None if valid (burning single-use JTI), or a Vietnamese error string if invalid/expired/replayed."""
+    if not token:
         return "Phiên xác thực không hợp lệ hoặc đã hết hạn. Vui lòng mở lại từ ứng dụng."
-    ts_str, _, sig = token.partition(".")
-    if not ts_str.isdigit() or len(sig) != 64:
+    parts = token.split(".")
+    if len(parts) != 3:
+        return "Phiên xác thực không hợp lệ."
+    ts_str, nonce, sig = parts
+    if not ts_str.isdigit() or not nonce or len(sig) != 64:
         return "Phiên xác thực không hợp lệ."
     issued_ms = int(ts_str)
     age_ms = now_ms - issued_ms
     if age_ms < -5000 or age_ms > _CHALLENGE_TTL_MS:
         return "Phiên xác thực đã hết hạn (quá 10 phút). Vui lòng đóng và mở lại từ ứng dụng."
-    if require_human_delay and age_ms < _MIN_REG_FILL_MS:
-        return "Thao tác quá nhanh, vui lòng thử lại."
     expected = mint_oauth_challenge_token(
         hs,
         client_id=client_id,
@@ -234,9 +481,15 @@ def verify_oauth_challenge_token(
         code_challenge=code_challenge,
         mode=mode,
         now_ms=issued_ms,
+        jti=nonce,
     )
     if not secrets.compare_digest(token, expected):
         return "Phiên xác thực không khớp. Vui lòng mở lại từ ứng dụng."
+    if require_human_delay and age_ms < _MIN_REG_FILL_MS:
+        return "Thao tác quá nhanh, vui lòng thử lại."
+    active_guard = _OAUTH_GUARD if guard is None else guard
+    if not active_guard.burn_jti_once(nonce):
+        return "Phiên gửi dữ liệu đã được sử dụng. Vui lòng thử lại."
     return None
 
 
@@ -324,18 +577,21 @@ def extract_device_id_from_scope(scope: str) -> Optional[str]:
 
 
 def is_valid_redirect_uri(uri: str) -> bool:
-    """Validate an OAuth 2.0 native/web redirect URI (forbids fragments & javascript:)."""
-    if not uri or not isinstance(uri, str) or "#" in uri:
+    """Strictly validate Element X OAuth 2.0 redirect URIs — blocks arbitrary
+    external `https://attacker.example` open-redirect DCR registrations!"""
+    if not uri or not isinstance(uri, str) or "#" in uri or len(uri) > 256:
         return False
     lower = uri.lower()
     if lower.startswith(("javascript:", "data:", "vbscript:", "file:")):
         return False
-    if lower.startswith("https://"):
-        return len(uri) > len("https://")
+    # Element X iOS Universal Link callback
+    if lower.startswith("https://element.io/oauth/"):
+        return len(uri) > len("https://element.io/oauth/")
+    # Local loopback testing
     if lower.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
         return True
-    # Native mobile custom URI schemes such as `io.element.android.x:/` or `elementx://callback`
-    return bool(_REDIRECT_SCHEME_RE.match(uri))
+    # Official Element X native mobile custom schemes (`io.element.android.x:/`, `elementx:/...`)
+    return bool(_ALLOWED_NATIVE_SCHEME_RE.match(uri))
 
 
 def append_oauth_query_params(redirect_uri: str, params: Dict[str, str]) -> str:
@@ -351,8 +607,13 @@ def append_oauth_query_params(redirect_uri: str, params: Dict[str, str]) -> str:
     return f"{base}{sep}{encoded}"
 
 
-def build_elementx_oauth_metadata(hs: "HomeServer") -> Dict[str, Any]:
-    """Build MSC2965 / RFC 8414 OAuth 2.0 Authorization Server Metadata."""
+def build_elementx_oauth_metadata(
+    hs: "HomeServer", request: Optional["SynapseRequest"] = None
+) -> Dict[str, Any]:
+    """Build MSC2965 / RFC 8414 OAuth 2.0 Authorization Server Metadata.
+    When requested by the genuine native Element X mobile SDK, attaches a
+    cryptographic IP-bound launch ticket (`elx_k`) and account app capability
+    (`elx_app`) so static GCS bucket URLs cannot be opened directly in browsers."""
     base_url = hs.config.server.public_baseurl.rstrip("/")
     issuer = f"{base_url}/oauth2"
     staff_cfg = getattr(hs.config, "staff", None)
@@ -366,13 +627,29 @@ def build_elementx_oauth_metadata(hs: "HomeServer") -> Dict[str, Any]:
         if staff_cfg is not None
         else None
     )
+    authz_url = ext_authz or f"{issuer}/authorize"
+    acct_url = ext_acct or f"{issuer}/account"
+
+    if request is not None and _is_native_elementx_sdk_request(request):
+        try:
+            now_ms = int(hs.get_clock().time_msec())
+        except Exception:
+            now_ms = int(time.time() * 1000)
+        client_ip = _get_real_client_ip(request)
+        if ext_authz:
+            ticket = mint_native_launch_ticket(hs, ip=client_ip, now_ms=now_ms)
+            authz_url = append_oauth_query_params(ext_authz, {"elx_k": ticket})
+        if ext_acct:
+            cap = compute_account_app_capability(hs)
+            acct_url = append_oauth_query_params(ext_acct, {"elx_app": cap})
+
     return {
         "issuer": issuer,
-        "authorization_endpoint": ext_authz or f"{issuer}/authorize",
+        "authorization_endpoint": authz_url,
         "token_endpoint": f"{issuer}/token",
         "registration_endpoint": f"{issuer}/register",
         "revocation_endpoint": f"{issuer}/revoke",
-        "account_management_uri": ext_acct or f"{issuer}/account",
+        "account_management_uri": acct_url,
         "account_management_actions_supported": [
             "org.matrix.profile",
             "org.matrix.sessions_list",
@@ -1217,7 +1494,8 @@ class OAuthOpenIdConfigServlet(RestServlet):
         self.hs = hs
 
     async def on_GET(self, request: "SynapseRequest") -> Tuple[int, JsonDict]:
-        return 200, build_elementx_oauth_metadata(self.hs)
+        _apply_oauth_security_headers(request)
+        return 200, build_elementx_oauth_metadata(self.hs, request=request)
 
 
 class OAuthRegisterClientServlet(RestServlet):
@@ -1231,6 +1509,12 @@ class OAuthRegisterClientServlet(RestServlet):
         self.store = store
 
     async def on_POST(self, request: "SynapseRequest") -> Tuple[int, JsonDict]:
+        _apply_oauth_security_headers(request)
+        if not _is_native_elementx_sdk_request(request):
+            return 403, {
+                "error": "access_denied",
+                "error_description": "Dynamic client registration is restricted to native Element X clients",
+            }
         client_ip = _get_real_client_ip(request)
         if not _OAUTH_GUARD.check_rate(f"dcr:{client_ip}", limit=10, window_sec=60.0):
             return 429, {
@@ -1294,6 +1578,11 @@ class OAuthRegisterClientServlet(RestServlet):
             redirect_uris=raw_uris,
             metadata=metadata,
         )
+        try:
+            now_ms = int(self.hs.get_clock().time_msec())
+        except Exception:
+            now_ms = issued_at * 1000
+        _OAUTH_GUARD.register_client_birth(client_id, _ip_subnet(client_ip), now_ms)
         return 201, metadata
 
 
@@ -1391,13 +1680,22 @@ class OAuthAuthorizeServlet(RestServlet):
     async def on_OPTIONS(
         self, request: "SynapseRequest"
     ) -> Tuple[int, JsonDict]:
+        _apply_oauth_security_headers(request)
         if not _apply_strict_oauth_cors(request, self.hs):
             return 403, {"ok": False, "error": "Origin not permitted"}
         return 204, {}
 
+    def _external_authz_configured(self) -> bool:
+        staff_cfg = getattr(self.hs.config, "staff", None)
+        return bool(
+            staff_cfg is not None
+            and getattr(staff_cfg, "staff_elementx_oauth_authorize_url", None)
+        )
+
     async def on_GET(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
+        _apply_oauth_security_headers(request)
         if not _apply_strict_oauth_cors(request, self.hs):
             return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
         wants_json = _wants_json_response(request)
@@ -1408,13 +1706,57 @@ class OAuthAuthorizeServlet(RestServlet):
             respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
             return None
 
-        params, _, err = await self._validate_oauth_params(request)
-        if err or params is None:
-            if wants_json:
-                return 400, {"ok": False, "fatal": True, "error": err or "Yêu cầu OAuth2 không hợp lệ."}
-            # Direct normal browser visit without valid Element X OAuth PKCE session -> redirect to Google!
+        # When external GCS bucket UI is active, block all external direct HTML hits to `/oauth2/authorize`
+        # (only localhost `[LIVE-6]` automated health verifier may render fallback HTML directly).
+        if (
+            not wants_json
+            and self._external_authz_configured()
+            and client_ip not in ("127.0.0.1", "::1", "0.0.0.0")
+        ):
             respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
             return None
+
+        params, client, err = await self._validate_oauth_params(request)
+        if err or params is None or client is None:
+            if wants_json:
+                return 400, {"ok": False, "fatal": True, "error": err or "Yêu cầu OAuth2 không hợp lệ."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        now_ms = int(self.hs.get_clock().time_msec())
+
+        if wants_json:
+            # 1. Verify cryptographic native-SDK launch ticket (`elx_k`) bound to IP subnet & 15m TTL
+            launch_ticket = _arg_str(request, "elx_k").strip()
+            if not verify_native_launch_ticket(
+                self.hs, launch_ticket, ip=client_ip, now_ms=now_ms
+            ):
+                return 403, {
+                    "ok": False,
+                    "fatal": True,
+                    "error": "Phiên khởi chạy từ ứng dụng không hợp lệ.",
+                }
+
+            # 2. Verify client_id freshness (<= 15 min), uncompleted state, and IP subnet match
+            db_created_ts = int(client.get("created_ts") or 0)
+            if not _OAUTH_GUARD.validate_client_for_authorize(
+                params["client_id"], _ip_subnet(client_ip), db_created_ts, now_ms
+            ):
+                return 403, {
+                    "ok": False,
+                    "fatal": True,
+                    "error": "Phiên đăng nhập đã hết hạn hoặc đã được sử dụng.",
+                }
+
+            # 3. ATOMIC SINGLE-OPEN BURN: `(client_id, code_challenge)` can only ever be loaded ONCE
+            #    (inside Element X's in-app popup). Any copied URL / Open in Safari / replay is burned!
+            view_key = f"{params['client_id']}:{params['code_challenge']}"
+            if not _OAUTH_GUARD.claim_single_open_view(view_key):
+                return 403, {
+                    "ok": False,
+                    "fatal": True,
+                    "error": "Liên kết xác thực chỉ được sử dụng một lần duy nhất trong ứng dụng.",
+                }
 
         reg_enabled = bool(self.hs.config.registration.enable_registration)
         captcha_enabled, site_key, _, captcha_configured = self._captcha_settings()
@@ -1432,7 +1774,6 @@ class OAuthAuthorizeServlet(RestServlet):
         elif is_create_prompt and reg_enabled and captcha_enabled and not captcha_configured:
             warn = "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
 
-        now_ms = int(self.hs.get_clock().time_msec())
         challenge_token = mint_oauth_challenge_token(
             self.hs,
             client_id=params["client_id"],
@@ -1472,6 +1813,7 @@ class OAuthAuthorizeServlet(RestServlet):
     async def on_POST(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
+        _apply_oauth_security_headers(request)
         if not _apply_strict_oauth_cors(request, self.hs):
             return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
         form = _parse_form_or_json(request)
@@ -1484,6 +1826,14 @@ class OAuthAuthorizeServlet(RestServlet):
             logger.warning("STAFF OAuth2: blocked honeypot submission from %s", client_ip)
             if wants_json:
                 return 403, {"ok": False, "fatal": True, "error": "Yêu cầu bị từ chối."}
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        if (
+            not wants_json
+            and self._external_authz_configured()
+            and client_ip not in ("127.0.0.1", "::1", "0.0.0.0")
+        ):
             respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
             return None
 
@@ -1503,6 +1853,23 @@ class OAuthAuthorizeServlet(RestServlet):
             respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
             return None
 
+        now_ms = int(self.hs.get_clock().time_msec())
+        if wants_json:
+            launch_ticket = (
+                form.get("elx_k") or _arg_str(request, "elx_k")
+            ).strip()
+            db_created_ts = int(client.get("created_ts") or 0)
+            if not verify_native_launch_ticket(
+                self.hs, launch_ticket, ip=client_ip, now_ms=now_ms
+            ) or not _OAUTH_GUARD.validate_client_for_authorize(
+                params["client_id"], _ip_subnet(client_ip), db_created_ts, now_ms
+            ):
+                return 403, {
+                    "ok": False,
+                    "fatal": True,
+                    "error": "Phiên xác thực ứng dụng không hợp lệ hoặc đã kết thúc.",
+                }
+
         reg_enabled = bool(self.hs.config.registration.enable_registration)
         captcha_enabled, site_key, secret_key, captcha_configured = (
             self._captcha_settings()
@@ -1520,13 +1887,10 @@ class OAuthAuthorizeServlet(RestServlet):
             if "password_confirm" in form
             else _arg_str(request, "password_confirm")
         )
-        now_ms = int(self.hs.get_clock().time_msec())
+        view_key = f"{params['client_id']}:{params['code_challenge']}"
 
-        def _fail(message: str, status: int = 200) -> Optional[Tuple[int, JsonDict]]:
-            if wants_json:
-                return status, {"ok": False, "error": message}
-            oauth_params_retry = dict(params)
-            oauth_params_retry["challenge_token"] = mint_oauth_challenge_token(
+        def _mint_retry_token() -> str:
+            return mint_oauth_challenge_token(
                 self.hs,
                 client_id=params["client_id"],
                 redirect_uri=params["redirect_uri"],
@@ -1534,6 +1898,20 @@ class OAuthAuthorizeServlet(RestServlet):
                 mode=form_mode,
                 now_ms=now_ms,
             )
+
+        def _fail(
+            message: str, status: int = 200, *, fatal: bool = False
+        ) -> Optional[Tuple[int, JsonDict]]:
+            if wants_json:
+                if fatal or _OAUTH_GUARD.record_popup_fail(view_key) > _MAX_POPUP_FAILS:
+                    return 403, {"ok": False, "fatal": True, "error": message}
+                return status, {
+                    "ok": False,
+                    "error": message,
+                    "challenge_token": _mint_retry_token(),
+                }
+            oauth_params_retry = dict(params)
+            oauth_params_retry["challenge_token"] = _mint_retry_token()
             page = _render_authorize_page(
                 server_name=self.hs.hostname,
                 mode=form_mode,
@@ -1552,9 +1930,9 @@ class OAuthAuthorizeServlet(RestServlet):
 
         # Prevent cross-mode tampering: cannot submit register on a login session or vice versa
         if wants_json and form_mode != expected_mode:
-            return _fail("Chế độ xác thực không khớp với phiên của ứng dụng.")
+            return _fail("Chế độ xác thực không khớp với phiên của ứng dụng.", fatal=True)
 
-        # Verify signed HMAC challenge_token for all external CORS JSON requests (and HTML forms carrying it)
+        # Verify signed single-use JTI HMAC challenge_token
         submitted_challenge = (
             form.get("challenge_token") or _arg_str(request, "challenge_token")
         ).strip()
@@ -1570,7 +1948,9 @@ class OAuthAuthorizeServlet(RestServlet):
                 require_human_delay=(form_mode == "register"),
             )
             if tok_err:
-                return _fail(tok_err)
+                # Missing/tampered/replayed challenge_token on JSON endpoint is fatal unless it was just fast human typing
+                is_fast_click = "quá nhanh" in tok_err
+                return _fail(tok_err, fatal=(wants_json and not is_fast_click))
 
         if not localpart or not password:
             return _fail("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.")
@@ -1686,6 +2066,8 @@ class OAuthAuthorizeServlet(RestServlet):
             expires_ts=now_ms + _CODE_TTL_MS,
         )
 
+        _OAUTH_GUARD.mark_client_completed(params["client_id"])
+
         cb_params: Dict[str, str] = {"code": raw_code}
         if params["state"]:
             cb_params["state"] = params["state"]
@@ -1699,7 +2081,17 @@ class OAuthAuthorizeServlet(RestServlet):
             params["client_id"],
         )
         if wants_json:
-            return 200, {"ok": True, "redirect_uri": target_url}
+            acct_session = mint_account_web_session(
+                self.hs,
+                user_id=user_id,
+                device_id=device_id,
+                now_ms=now_ms,
+            )
+            return 200, {
+                "ok": True,
+                "redirect_uri": target_url,
+                "account_session": acct_session,
+            }
         respond_with_redirect(request, target_url.encode("utf-8"), statusCode=303)
         return None
 
@@ -1907,126 +2299,82 @@ class OAuthRevokeServlet(RestServlet):
 
 
 class OAuthAccountServlet(RestServlet):
-    """Self-service password management page (`GET / POST /oauth2/account`)."""
+    """MAS-style authenticated self-service account portal (`GET / POST /oauth2/account`).
+    Automatically loads the authenticated Element X user's profile, password changer,
+    and active sessions list via their revocable HMAC `account_session` (bound to
+    their live Synapse `device_id`), while rejecting any direct/unauthenticated browser access."""
 
     PATTERNS = _oauth_pattern(r"/account")
 
-    def __init__(self, hs: "HomeServer"):
+    def __init__(self, hs: "HomeServer", store: Optional["StaffStore"] = None):
         super().__init__()
         self.hs = hs
+        self.store = store
 
-    def _render(self, msg: str = "", ok: bool = False, username: str = "") -> str:
-        esc = html.escape
-        alert_cls = "alert-ok" if ok else "alert-err"
-        alert_icon = _OK_ICON_SVG if ok else _ALERT_ICON_SVG
-        hidden_cls = "" if msg else "hidden"
-        banner = f"""<div id="alert-box" class="alert {alert_cls} {hidden_cls}" role="alert" aria-live="assertive">
-      {alert_icon}
-      <div id="alert-text">{esc(msg)}</div>
-    </div>"""
-        return f"""<!DOCTYPE html>
-<html lang="vi">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Quản lý tài khoản</title>
-<style>{_MATRIX_SHARED_CSS}</style>
-</head>
-<body>
-<div class="shell">
-  <div class="card" id="acct-card">
-    <div class="top-loader" aria-hidden="true"></div>
-    <div class="brand">
-      <div class="matrix-mark">{_MATRIX_LOGO_SVG}</div>
-      <h1>Đổi mật khẩu</h1>
-      <p class="subtitle">Cập nhật mật khẩu tài khoản của bạn</p>
-    </div>
-    {banner}
-    <form id="acct-form" method="POST" action="/oauth2/account" novalidate>
-      <div class="field">
-        <label for="username">Tên đăng nhập</label>
-        <div class="input-box">
-          <input type="text" id="username" name="username"
-                 value="{esc(username, True)}" placeholder="Nhập tên đăng nhập"
-                 maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false" required>
-        </div>
-      </div>
-      <div class="field">
-        <label for="old_password">Mật khẩu hiện tại</label>
-        <div class="input-box">
-          <input type="password" id="old_password" name="old_password" class="has-eye"
-                 placeholder="Nhập mật khẩu hiện tại" maxlength="128" autocomplete="current-password" required>
-          {_EYE_BUTTON_HTML}
-        </div>
-      </div>
-      <div class="field">
-        <label for="new_password">Mật khẩu mới</label>
-        <div class="input-box">
-          <input type="password" id="new_password" name="new_password" class="has-eye"
-                 placeholder="Từ 6–128 ký tự" maxlength="128" autocomplete="new-password" required>
-          {_EYE_BUTTON_HTML}
-        </div>
-      </div>
-      <div class="field">
-        <label for="new_password_confirm">Xác nhận mật khẩu mới</label>
-        <div class="input-box">
-          <input type="password" id="new_password_confirm" name="new_password_confirm" class="has-eye"
-                 placeholder="Nhập lại mật khẩu mới" maxlength="128" autocomplete="new-password" required>
-          {_EYE_BUTTON_HTML}
-        </div>
-      </div>
-      <button type="submit" id="submit-btn" class="submit-btn">
-        <span id="btn-spinner" class="spinner hidden" aria-hidden="true"></span>
-        <span id="btn-label">Cập nhật mật khẩu</span>
-      </button>
-    </form>
-  </div>
-  <div class="footer">Bảo mật theo giao thức Matrix &bull; OAuth 2.0</div>
-</div>
-<script>
-var isSubmitting = false;
-function togglePw(btn) {{
-  if (isSubmitting) return;
-  var input = btn.parentElement.querySelector('input');
-  if (!input) return;
-  var show = input.type === 'password';
-  input.type = show ? 'text' : 'password';
-  btn.querySelector('.ic-eye').classList.toggle('hidden', show);
-  btn.querySelector('.ic-off').classList.toggle('hidden', !show);
-}}
-document.getElementById('acct-form').addEventListener('submit', function(ev) {{
-  if (isSubmitting) {{ ev.preventDefault(); return; }}
-  var u = document.getElementById('username');
-  var o = document.getElementById('old_password');
-  var n = document.getElementById('new_password');
-  var c = document.getElementById('new_password_confirm');
-  var box = document.getElementById('alert-box');
-  var txt = document.getElementById('alert-text');
-  function err(m, el) {{
-    ev.preventDefault();
-    box.className = 'alert alert-err';
-    txt.textContent = m;
-    if (el) {{ el.classList.add('is-invalid'); el.focus(); }}
-  }}
-  var uv = (u.value || '').trim();
-  if (!uv || uv.length < 2 || uv.length > 64) return err('Tên đăng nhập phải có độ dài từ 2 đến 64 ký tự.', u);
-  if (!o.value || o.value.length < 6) return err('Mật khẩu hiện tại phải có ít nhất 6 ký tự.', o);
-  if (!n.value || n.value.length < 6 || n.value.length > 128) return err('Mật khẩu mới phải có từ 6 đến 128 ký tự.', n);
-  if (n.value !== c.value) return err('Mật khẩu mới nhập lại không khớp.', c);
-  isSubmitting = true;
-  document.getElementById('acct-card').classList.add('is-loading');
-  document.getElementById('submit-btn').disabled = true;
-  document.querySelectorAll('#acct-form input').forEach(function(inp) {{ inp.setAttribute('readonly', 'readonly'); }});
-  document.getElementById('btn-spinner').classList.remove('hidden');
-  document.getElementById('btn-label').textContent = 'Đang cập nhật...';
-}});
-</script>
-</body>
-</html>"""
+    async def _verify_live_account_session(
+        self, request: "SynapseRequest", form: Dict[str, str], now_ms: int
+    ) -> Optional[Tuple[str, str, List[JsonDict]]]:
+        """Verify `elx_app` capability + `account_session` HMAC + live Synapse device existence."""
+        cap = (form.get("elx_app") or _arg_str(request, "elx_app")).strip()
+        expected_cap = compute_account_app_capability(self.hs)
+        if not cap or not secrets.compare_digest(cap, expected_cap):
+            return None
+
+        raw_sess = (
+            form.get("account_session") or _arg_str(request, "account_session")
+        ).strip()
+        if not raw_sess:
+            auth_hdr = _req_header_str(request, b"Authorization")
+            if auth_hdr.lower().startswith("bearer "):
+                raw_sess = auth_hdr[7:].strip()
+        parsed = parse_and_verify_account_web_session(
+            self.hs, raw_sess, now_ms=now_ms
+        )
+        if parsed is None:
+            return None
+        user_id, device_id = parsed
+
+        # Confirm user is not deactivated and `device_id` is still active in Synapse!
+        # (Logging out of Element X deletes `device_id`, revoking `account_session` immediately.)
+        try:
+            main_store = self.hs.get_datastores().main
+            if await main_store.get_user_deactivated_status(user_id):
+                return None
+            devices = await self.hs.get_device_handler().get_devices_by_user(user_id)
+        except Exception:
+            logger.exception("STAFF OAuth2: failed verifying live device for %s", user_id)
+            return None
+
+        if not any(d.get("device_id") == device_id for d in devices):
+            return None
+        return user_id, device_id, devices
+
+    @staticmethod
+    def _format_devices(
+        devices: List[JsonDict], current_device_id: str
+    ) -> List[Dict[str, Any]]:
+        formatted: List[Dict[str, Any]] = []
+        for d in devices:
+            did = str(d.get("device_id") or "")
+            if not did:
+                continue
+            formatted.append(
+                {
+                    "device_id": did,
+                    "display_name": str(d.get("display_name") or did)[:80],
+                    "last_seen_ts": int(d.get("last_seen_ts") or 0),
+                    "is_current": did == current_device_id,
+                }
+            )
+        formatted.sort(
+            key=lambda item: (0 if item["is_current"] else 1, -item["last_seen_ts"])
+        )
+        return formatted
 
     async def on_OPTIONS(
         self, request: "SynapseRequest"
     ) -> Tuple[int, JsonDict]:
+        _apply_oauth_security_headers(request)
         if not _apply_strict_oauth_cors(request, self.hs):
             return 403, {"ok": False, "error": "Origin not permitted"}
         return 204, {}
@@ -2034,76 +2382,163 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
     async def on_GET(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
-        if not _apply_strict_oauth_cors(request, self.hs):
-            if _wants_json_response(request):
-                return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
-            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
-            return None
-        wants_json = _wants_json_response(request)
-        client_ip = _get_real_client_ip(request)
-        if not _OAUTH_GUARD.check_rate(f"acct_get:{client_ip}", limit=30, window_sec=60.0):
-            if wants_json:
-                return 429, {"ok": False, "error": "Bạn thao tác quá nhanh. Vui lòng đợi ít phút."}
-            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
-            return None
-        if wants_json:
-            now_ms = int(self.hs.get_clock().time_msec())
-            tok = mint_oauth_challenge_token(
-                self.hs,
-                client_id="account",
-                redirect_uri="account",
-                code_challenge="account",
-                mode="account",
-                now_ms=now_ms,
-            )
-            return 200, {"ok": True, "challenge_token": tok}
-        # Only render self-service account page when invoked with Element X account action param;
-        # direct browser probes redirect straight to Google.
-        if not _arg_str(request, "action") and not _arg_str(request, "view"):
-            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
-            return None
-        respond_with_html(request, 200, self._render())
+        _apply_oauth_security_headers(request)
+        # All direct GET hits to `/oauth2/account` redirect immediately to Google!
+        respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
         return None
 
     async def on_POST(
         self, request: "SynapseRequest"
     ) -> Optional[Tuple[int, JsonDict]]:
+        _apply_oauth_security_headers(request)
         if not _apply_strict_oauth_cors(request, self.hs):
             return 403, {"ok": False, "fatal": True, "error": "Nguồn truy cập không hợp lệ."}
         form = _parse_form_or_json(request)
         wants_json = _wants_json_response(request, form)
+        if not wants_json:
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
         client_ip = _get_real_client_ip(request)
         honeypot = (form.get("website_url") or _arg_str(request, "website_url")).strip()
         if honeypot:
-            if wants_json:
-                return 403, {"ok": False, "fatal": True, "error": "Yêu cầu bị từ chối."}
-            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
-            return None
-        if not _OAUTH_GUARD.check_rate(f"acct_post:{client_ip}", limit=10, window_sec=60.0):
-            if wants_json:
-                return 429, {"ok": False, "error": "Bạn thao tác quá nhanh. Vui lòng đợi 1 phút rồi thử lại."}
-            respond_with_html(request, 429, self._render("Bạn thao tác quá nhanh. Vui lòng đợi 1 phút rồi thử lại."))
-            return None
-        if wants_json:
-            submitted_challenge = (
-                form.get("challenge_token") or _arg_str(request, "challenge_token")
-            ).strip()
-            now_ms = int(self.hs.get_clock().time_msec())
-            tok_err = verify_oauth_challenge_token(
+            return 403, {"ok": False, "fatal": True, "error": "Yêu cầu bị từ chối."}
+
+        op = (form.get("op") or _arg_str(request, "op", "password")).strip().lower()
+        rate_limit = 25 if op == "init" else 10
+        if not _OAUTH_GUARD.check_rate(
+            f"acct_{op}:{client_ip}", limit=rate_limit, window_sec=60.0
+        ):
+            return 429, {
+                "ok": False,
+                "error": "Bạn thao tác quá nhanh. Vui lòng đợi 1 phút rồi thử lại.",
+            }
+
+        now_ms = int(self.hs.get_clock().time_msec())
+        verified = await self._verify_live_account_session(request, form, now_ms)
+        if verified is None:
+            return 403, {
+                "ok": False,
+                "fatal": True,
+                "error": "Phiên quản lý tài khoản không hợp lệ hoặc đã đăng xuất.",
+            }
+        user_id, device_id, devices = verified
+        localpart = _normalize_localpart(user_id, self.hs.hostname)
+
+        def _mint_acct_challenge() -> str:
+            return mint_oauth_challenge_token(
                 self.hs,
-                submitted_challenge,
-                client_id="account",
-                redirect_uri="account",
-                code_challenge="account",
+                client_id=user_id,
+                redirect_uri=device_id,
+                code_challenge="account_portal",
                 mode="account",
                 now_ms=now_ms,
             )
-            if tok_err:
-                return 200, {"ok": False, "error": tok_err}
-        localpart = _normalize_localpart(
-            form.get("username") or _arg_str(request, "username"),
-            self.hs.hostname,
+
+        if op == "init":
+            displayname = ""
+            try:
+                dn = await self.hs.get_profile_handler().get_displayname(
+                    UserID.from_string(user_id)
+                )
+                displayname = str(dn or "")
+            except Exception:
+                displayname = localpart
+            return 200, {
+                "ok": True,
+                "username": localpart,
+                "displayname": displayname or localpart,
+                "current_device_id": device_id,
+                "devices": self._format_devices(devices, device_id),
+                "challenge_token": _mint_acct_challenge(),
+            }
+
+        # Mutating operations (`profile`, `password`, `revoke_device`) require a valid single-use challenge_token
+        submitted_challenge = (
+            form.get("challenge_token") or _arg_str(request, "challenge_token")
+        ).strip()
+        tok_err = verify_oauth_challenge_token(
+            self.hs,
+            submitted_challenge,
+            client_id=user_id,
+            redirect_uri=device_id,
+            code_challenge="account_portal",
+            mode="account",
+            now_ms=now_ms,
         )
+        if tok_err:
+            return 403, {"ok": False, "fatal": True, "error": tok_err}
+
+        if op == "profile":
+            new_dn = (form.get("displayname") or "").strip()
+            if not new_dn or len(new_dn) > 64:
+                return 200, {
+                    "ok": False,
+                    "error": "Tên hiển thị phải từ 1 đến 64 ký tự.",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+            try:
+                target_uid = UserID.from_string(user_id)
+                requester = create_requester(target_uid, device_id=device_id)
+                await self.hs.get_profile_handler().set_displayname(
+                    target_uid, requester, new_dn
+                )
+                return 200, {
+                    "ok": True,
+                    "displayname": new_dn,
+                    "message": "Đã cập nhật tên hiển thị thành công!",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+            except SynapseError as e:
+                return 200, {
+                    "ok": False,
+                    "error": _friendly_synapse_error(e),
+                    "challenge_token": _mint_acct_challenge(),
+                }
+            except Exception:
+                logger.exception("STAFF OAuth2: displayname update failed for %s", user_id)
+                return 200, {
+                    "ok": False,
+                    "error": "Không thể cập nhật tên hiển thị lúc này.",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+
+        if op == "revoke_device":
+            target_dev = (form.get("target_device_id") or "").strip()
+            if not target_dev or target_dev == device_id:
+                return 200, {
+                    "ok": False,
+                    "error": "Không thể tự đăng xuất thiết bị đang thao tác tại đây.",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+            if not any(d.get("device_id") == target_dev for d in devices):
+                return 200, {
+                    "ok": False,
+                    "error": "Thiết bị không tồn tại hoặc đã đăng xuất.",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+            try:
+                await self.hs.get_device_handler().delete_devices(
+                    user_id, [target_dev]
+                )
+                updated = await self.hs.get_device_handler().get_devices_by_user(
+                    user_id
+                )
+                return 200, {
+                    "ok": True,
+                    "devices": self._format_devices(updated, device_id),
+                    "message": "Đã đăng xuất thiết bị thành công!",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+            except Exception:
+                logger.exception("STAFF OAuth2: revoke_device failed for %s", user_id)
+                return 200, {
+                    "ok": False,
+                    "error": "Không thể đăng xuất thiết bị lúc này.",
+                    "challenge_token": _mint_acct_challenge(),
+                }
+
+        # Default op == "password" (authenticated user — NO username re-entry!)
         old_pw = form.get("old_password") if "old_password" in form else _arg_str(request, "old_password")
         new_pw = form.get("new_password") if "new_password" in form else _arg_str(request, "new_password")
         confirm_pw = (
@@ -2111,28 +2546,35 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
             if "new_password_confirm" in form
             else _arg_str(request, "new_password_confirm")
         )
-
-        def _acct_resp(msg: str, ok: bool = False) -> Optional[Tuple[int, JsonDict]]:
-            if wants_json:
-                return 200, {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
-            respond_with_html(request, 200, self._render(msg, ok=ok, username=localpart))
-            return None
-
-        if not localpart or not old_pw or not new_pw:
-            return _acct_resp("Vui lòng điền đầy đủ thông tin.")
         lock_rem = _OAUTH_GUARD.is_locked_out(client_ip, localpart)
         if lock_rem > 0:
-            return _acct_resp(
-                f"Tài khoản tạm khóa {lock_rem} giây do nhập sai mật khẩu quá nhiều lần."
-            )
+            return 200, {
+                "ok": False,
+                "error": f"Tạm khóa đổi mật khẩu {lock_rem} giây do nhập sai quá nhiều lần.",
+                "challenge_token": _mint_acct_challenge(),
+            }
+        if not old_pw or not new_pw:
+            return 200, {
+                "ok": False,
+                "error": "Vui lòng nhập đầy đủ mật khẩu hiện tại và mật khẩu mới.",
+                "challenge_token": _mint_acct_challenge(),
+            }
         if len(new_pw) < 6 or len(new_pw) > 128:
-            return _acct_resp("Mật khẩu mới phải có từ 6 đến 128 ký tự.")
+            return 200, {
+                "ok": False,
+                "error": "Mật khẩu mới phải có từ 6 đến 128 ký tự.",
+                "challenge_token": _mint_acct_challenge(),
+            }
         if new_pw != confirm_pw:
-            return _acct_resp("Mật khẩu mới nhập lại không khớp.")
+            return 200, {
+                "ok": False,
+                "error": "Mật khẩu mới nhập lại không khớp.",
+                "challenge_token": _mint_acct_challenge(),
+            }
 
         auth_handler = self.hs.get_auth_handler()
         try:
-            user_id, _ = await auth_handler.validate_login(
+            await auth_handler.validate_login(
                 login_submission={
                     "type": "m.login.password",
                     "identifier": {"type": "m.id.user", "user": localpart},
@@ -2145,13 +2587,25 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
             await self.hs.get_set_password_handler().set_password(
                 user_id, pw_hash, logout_devices=False
             )
-            return _acct_resp("Đã cập nhật mật khẩu thành công!", ok=True)
+            return 200, {
+                "ok": True,
+                "message": "Đã cập nhật mật khẩu thành công!",
+                "challenge_token": _mint_acct_challenge(),
+            }
         except (LoginError, SynapseError) as e:
             _OAUTH_GUARD.record_auth_failure(client_ip, localpart)
-            return _acct_resp(_friendly_synapse_error(e))
+            return 200, {
+                "ok": False,
+                "error": _friendly_synapse_error(e),
+                "challenge_token": _mint_acct_challenge(),
+            }
         except Exception:
             logger.exception("STAFF OAuth2: password change failed for %r", localpart)
-            return _acct_resp("Không thể đổi mật khẩu lúc này, vui lòng thử lại.")
+            return 200, {
+                "ok": False,
+                "error": "Không thể đổi mật khẩu lúc này, vui lòng thử lại.",
+                "challenge_token": _mint_acct_challenge(),
+            }
 
 
 def register_oauth_servlets(
@@ -2162,4 +2616,4 @@ def register_oauth_servlets(
     OAuthAuthorizeServlet(hs, store).register(resource)
     OAuthTokenServlet(hs, store).register(resource)
     OAuthRevokeServlet(hs, store).register(resource)
-    OAuthAccountServlet(hs).register(resource)
+    OAuthAccountServlet(hs, store).register(resource)

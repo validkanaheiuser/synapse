@@ -639,11 +639,24 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
     def test_oauth_security_guard_lockout_and_hmac_challenge_token(self) -> None:
         from synapse.staff_module.rest_oauth_bridge import (
             _OAuthSecurityGuard,
+            build_elementx_oauth_metadata,
+            is_valid_redirect_uri,
+            mint_account_web_session,
+            mint_native_launch_ticket,
             mint_oauth_challenge_token,
+            parse_and_verify_account_web_session,
+            verify_native_launch_ticket,
             verify_oauth_challenge_token,
         )
 
+        # Arbitrary third-party HTTPS phishing redirect URIs MUST be rejected
+        self.assertFalse(is_valid_redirect_uri("https://evil-phishing.example/oauth/cb"))
+
         guard = _OAuthSecurityGuard()
+        # Single-open popup burn: 1st load succeeds, 2nd load (copy-paste URL to browser) fails!
+        self.assertTrue(guard.claim_single_open_view("elx_1:chal_1", now=50.0))
+        self.assertFalse(guard.claim_single_open_view("elx_1:chal_1", now=50.5))
+
         # Rate limiter enforces sliding-window cap per key
         for _ in range(3):
             self.assertTrue(guard.check_rate("test_ip", limit=3, window_sec=60.0, now=100.0))
@@ -661,10 +674,57 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
 
         hs = SimpleNamespace(
             hostname="xchat247.com",
+            get_clock=lambda: SimpleNamespace(time_msec=lambda: 50_000),
             config=SimpleNamespace(
-                key=SimpleNamespace(form_secret="unit_test_secret_key_123456")
+                server=SimpleNamespace(public_baseurl="https://xchat247.com/"),
+                key=SimpleNamespace(form_secret="unit_test_secret_key_123456"),
+                staff=SimpleNamespace(
+                    staff_elementx_oauth_authorize_url="https://storage.googleapis.com/serving-webs/auth.html",
+                    staff_elementx_oauth_account_url="https://storage.googleapis.com/serving-webs/auth.html?view=account",
+                ),
             ),
         )
+
+        # Native launch ticket bound to /24 IP subnet
+        lt = mint_native_launch_ticket(hs, ip="203.0.113.45", now_ms=50_000)
+        self.assertTrue(verify_native_launch_ticket(hs, lt, ip="203.0.113.99", now_ms=60_000))
+        self.assertFalse(verify_native_launch_ticket(hs, lt, ip="198.51.100.10", now_ms=60_000))
+
+        # Browser auth_metadata request does NOT mint elx_k / elx_app, whereas native Element X SDK DOES
+        browser_hdrs = {
+            b"user-agent": b"Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X)",
+            b"sec-fetch-mode": b"navigate",
+            b"cf-connecting-ip": b"203.0.113.45",
+        }
+        browser_req = SimpleNamespace(
+            getHeader=lambda k: browser_hdrs.get(k.lower()),
+            getClientIP=lambda: "203.0.113.45",
+        )
+        meta_browser = build_elementx_oauth_metadata(hs, request=browser_req)
+        self.assertNotIn("elx_k=", meta_browser["authorization_endpoint"])
+        self.assertNotIn("elx_app=", meta_browser["account_management_uri"])
+
+        native_hdrs = {
+            b"user-agent": b"Element X/26.12.3 (iPhone; iOS 18.2; MatrixRustSDK)",
+            b"cf-connecting-ip": b"203.0.113.45",
+        }
+        native_req = SimpleNamespace(
+            getHeader=lambda k: native_hdrs.get(k.lower()),
+            getClientIP=lambda: "203.0.113.45",
+        )
+        meta_native = build_elementx_oauth_metadata(hs, request=native_req)
+        self.assertIn("elx_k=", meta_native["authorization_endpoint"])
+        self.assertIn("elx_app=", meta_native["account_management_uri"])
+
+        # Account web session roundtrip
+        acct_sess = mint_account_web_session(
+            hs, user_id="@yukox:xchat247.com", device_id="DEV99", now_ms=50_000
+        )
+        self.assertEqual(
+            parse_and_verify_account_web_session(hs, acct_sess, now_ms=60_000),
+            ("@yukox:xchat247.com", "DEV99"),
+        )
+
         tok = mint_oauth_challenge_token(
             hs,
             client_id="elx_abc",
@@ -673,7 +733,7 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
             mode="register",
             now_ms=10_000,
         )
-        # Too fast (< 1.2s) for registration -> rejected
+        # Too fast (< 1.2s) for registration -> rejected (does NOT burn JTI yet)
         self.assertIsNotNone(
             verify_oauth_challenge_token(
                 hs,
@@ -684,9 +744,10 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
                 mode="register",
                 now_ms=10_500,
                 require_human_delay=True,
+                guard=guard,
             )
         )
-        # Valid after >= 1.2s -> accepted (None)
+        # Valid after >= 1.2s -> accepted (None) and burns JTI
         self.assertIsNone(
             verify_oauth_challenge_token(
                 hs,
@@ -697,9 +758,10 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
                 mode="register",
                 now_ms=12_000,
                 require_human_delay=True,
+                guard=guard,
             )
         )
-        # Mode tampering (register token submitted on login) -> rejected
+        # Replaying the exact same challenge_token a second time -> rejected!
         self.assertIsNotNone(
             verify_oauth_challenge_token(
                 hs,
@@ -707,8 +769,31 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
                 client_id="elx_abc",
                 redirect_uri="io.element.android.x:/",
                 code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                mode="register",
+                now_ms=13_000,
+                require_human_delay=True,
+                guard=guard,
+            )
+        )
+        # Mode tampering (register token submitted on login) -> rejected
+        tok2 = mint_oauth_challenge_token(
+            hs,
+            client_id="elx_abc",
+            redirect_uri="io.element.android.x:/",
+            code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            mode="register",
+            now_ms=10_000,
+        )
+        self.assertIsNotNone(
+            verify_oauth_challenge_token(
+                hs,
+                tok2,
+                client_id="elx_abc",
+                redirect_uri="io.element.android.x:/",
+                code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
                 mode="login",
                 now_ms=12_000,
+                guard=guard,
             )
         )
 

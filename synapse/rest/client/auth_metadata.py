@@ -88,7 +88,11 @@ class AuthIssuerServlet(RestServlet):
                 build_elementx_oauth_metadata,
             )
 
-            meta = build_elementx_oauth_metadata(self._hs)
+            request.setHeader(
+                b"Cache-Control",
+                b"private, no-store, no-cache, max-age=0",
+            )
+            meta = build_elementx_oauth_metadata(self._hs, request=request)
             return 200, {"issuer": meta["issuer"]}
 
         else:
@@ -163,7 +167,11 @@ class AuthMetadataServlet(RestServlet):
                 build_elementx_oauth_metadata,
             )
 
-            return 200, build_elementx_oauth_metadata(self._hs)
+            request.setHeader(
+                b"Cache-Control",
+                b"private, no-store, no-cache, max-age=0",
+            )
+            return 200, build_elementx_oauth_metadata(self._hs, request=request)
 
         else:
             # Wouldn't expect this to be reached: the servlet shouldn't have been
