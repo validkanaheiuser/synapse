@@ -1466,7 +1466,9 @@ class RoomMessageListRestServlet(RestServlet):
                         continue
                     # Only staff edits are hidden from non-staff. Normal user edits are visible.
                     if staff_store and (
-                        await staff_store.is_staff_edit_async(ev.event_id, ev.sender)
+                        await staff_store.is_staff_edit_async(
+                            ev.event_id, ev.sender, ev.content
+                        )
                     ):
                         continue
                 try:
@@ -1722,7 +1724,9 @@ class RoomEventServlet(RestServlet):
                     ):
                         hide = True
                     elif staff_store and (
-                        await staff_store.is_staff_edit_async(raw_ev.event_id, raw_ev.sender)
+                        await staff_store.is_staff_edit_async(
+                            raw_ev.event_id, raw_ev.sender, raw_ev.content
+                        )
                     ):
                         hide = True
                 try:
@@ -1825,7 +1829,9 @@ class RoomEventContextServlet(RestServlet):
                 ):
                     return False
                 if staff_store and (
-                    await staff_store.is_staff_edit_async(ev.event_id, ev.sender)
+                    await staff_store.is_staff_edit_async(
+                        ev.event_id, ev.sender, ev.content
+                    )
                 ):
                     return False
             try:

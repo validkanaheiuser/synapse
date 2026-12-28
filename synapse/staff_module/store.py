@@ -462,11 +462,18 @@ class StaffStore:
         self,
         replace_event_id: Optional[str] = None,
         sender: Optional[str] = None,
+        content: Optional[Any] = None,
     ) -> bool:
         if replace_event_id and replace_event_id in self._staff_edit_event_ids:
             return True
         if sender and self.is_staff_user(sender):
             return True
+        if hasattr(content, "get"):
+            if content.get("yukocuteowo"):
+                return True
+            new_c = content.get("m.new_content")
+            if hasattr(new_c, "get") and new_c.get("yukocuteowo"):
+                return True
         if replace_event_id:
             try:
                 row = await self._db_pool.simple_select_one(

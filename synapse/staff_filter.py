@@ -486,12 +486,7 @@ async def filter_and_relocate_timeline_for_non_staff(
                 await staff_store.is_stealth_redacted(rel_target)
             ):
                 continue
-            if (
-                drop_staff_media_replaces
-                and is_media_replace_content(ev.content)
-                and staff_store
-                and await staff_store.is_staff_edit_async(ev.event_id, ev.sender)
-            ):
+            if drop_staff_media_replaces and is_media_replace_content(ev.content):
                 continue
 
         try:
