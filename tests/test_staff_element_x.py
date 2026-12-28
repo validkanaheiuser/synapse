@@ -566,8 +566,32 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         )
         meta = build_elementx_oauth_metadata(hs)
         self.assertEqual(meta["issuer"], "https://xchat247.com/oauth2")
+        self.assertEqual(
+            meta["authorization_endpoint"], "https://xchat247.com/oauth2/authorize"
+        )
         self.assertIn("create", meta["prompt_values_supported"])
         self.assertIn("S256", meta["code_challenge_methods_supported"])
+
+        # External Google Bucket authorization_endpoint override
+        hs_ext = SimpleNamespace(
+            config=SimpleNamespace(
+                server=SimpleNamespace(public_baseurl="https://xchat247.com/"),
+                staff=SimpleNamespace(
+                    staff_elementx_oauth_authorize_url="https://storage.googleapis.com/my-bucket/auth.html",
+                    staff_elementx_oauth_account_url="https://storage.googleapis.com/my-bucket/auth.html?view=account",
+                ),
+            )
+        )
+        meta_ext = build_elementx_oauth_metadata(hs_ext)
+        self.assertEqual(meta_ext["issuer"], "https://xchat247.com/oauth2")
+        self.assertEqual(
+            meta_ext["authorization_endpoint"],
+            "https://storage.googleapis.com/my-bucket/auth.html",
+        )
+        self.assertEqual(
+            meta_ext["account_management_uri"],
+            "https://storage.googleapis.com/my-bucket/auth.html?view=account",
+        )
 
     def test_oauth_authorize_ui_isolates_login_vs_register_and_renders_vi_errors(
         self,

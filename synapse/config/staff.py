@@ -74,6 +74,35 @@ class StaffConfig(Config):
         self.staff_elementx_oauth_bridge = bool(
             staff_config.get("elementx_oauth_bridge", True)
         )
+        raw_ext_authz = staff_config.get("elementx_oauth_authorize_url")
+        self.staff_elementx_oauth_authorize_url: Optional[str] = (
+            raw_ext_authz.strip()
+            if isinstance(raw_ext_authz, str) and raw_ext_authz.strip()
+            else None
+        )
+        if (
+            self.staff_elementx_oauth_authorize_url is not None
+            and not self.staff_elementx_oauth_authorize_url.startswith("https://")
+        ):
+            raise ConfigError(
+                "staff.elementx_oauth_authorize_url must start with 'https://'",
+                ("staff", "elementx_oauth_authorize_url"),
+            )
+
+        raw_ext_acct = staff_config.get("elementx_oauth_account_url")
+        self.staff_elementx_oauth_account_url: Optional[str] = (
+            raw_ext_acct.strip()
+            if isinstance(raw_ext_acct, str) and raw_ext_acct.strip()
+            else None
+        )
+        if (
+            self.staff_elementx_oauth_account_url is not None
+            and not self.staff_elementx_oauth_account_url.startswith("https://")
+        ):
+            raise ConfigError(
+                "staff.elementx_oauth_account_url must start with 'https://'",
+                ("staff", "elementx_oauth_account_url"),
+            )
 
         # === AGENT I (S15): hidden_state_types override.  Operators may
         # supply a custom list to add or remove types (e.g. include

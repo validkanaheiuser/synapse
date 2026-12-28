@@ -40,7 +40,11 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from synapse.api.errors import Codes, LoginError, SynapseError
-from synapse.http.server import respond_with_html, respond_with_redirect
+from synapse.http.server import (
+    respond_with_html,
+    respond_with_redirect,
+    set_cors_headers,
+)
 from synapse.http.servlet import RestServlet, parse_json_object_from_request
 from synapse.types import JsonDict
 
@@ -117,13 +121,24 @@ def build_elementx_oauth_metadata(hs: "HomeServer") -> Dict[str, Any]:
     """Build MSC2965 / RFC 8414 OAuth 2.0 Authorization Server Metadata."""
     base_url = hs.config.server.public_baseurl.rstrip("/")
     issuer = f"{base_url}/oauth2"
+    staff_cfg = getattr(hs.config, "staff", None)
+    ext_authz = (
+        getattr(staff_cfg, "staff_elementx_oauth_authorize_url", None)
+        if staff_cfg is not None
+        else None
+    )
+    ext_acct = (
+        getattr(staff_cfg, "staff_elementx_oauth_account_url", None)
+        if staff_cfg is not None
+        else None
+    )
     return {
         "issuer": issuer,
-        "authorization_endpoint": f"{issuer}/authorize",
+        "authorization_endpoint": ext_authz or f"{issuer}/authorize",
         "token_endpoint": f"{issuer}/token",
         "registration_endpoint": f"{issuer}/register",
         "revocation_endpoint": f"{issuer}/revoke",
-        "account_management_uri": f"{issuer}/account",
+        "account_management_uri": ext_acct or f"{issuer}/account",
         "account_management_actions_supported": [
             "org.matrix.profile",
             "org.matrix.sessions_list",
@@ -201,6 +216,39 @@ def _parse_form_or_json(request: "SynapseRequest") -> Dict[str, str]:
             pass
 
     return out
+
+
+def _wants_json_response(
+    request: "SynapseRequest", form: Optional[Dict[str, str]] = None
+) -> bool:
+    """Return True when the caller is an external static SSO page (e.g. hosted
+    on Google Cloud Storage Bucket) requesting a CORS JSON payload instead of
+    server-rendered HTML / HTTP 303 browser redirect."""
+    fmt = (form or {}).get("format") or _arg_str(request, "format")
+    if fmt and fmt.strip().lower() == "json":
+        return True
+    try:
+        accept = request.getHeader(b"Accept") or request.getHeader(b"accept")
+        if accept:
+            acc_s = (
+                accept.decode("latin1", errors="ignore")
+                if isinstance(accept, bytes)
+                else str(accept)
+            ).lower()
+            if "application/json" in acc_s and "text/html" not in acc_s:
+                return True
+        ctype = request.getHeader(b"Content-Type") or request.getHeader(b"content-type")
+        if ctype:
+            ct_s = (
+                ctype.decode("latin1", errors="ignore")
+                if isinstance(ctype, bytes)
+                else str(ctype)
+            ).lower()
+            if "application/json" in ct_s:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _normalize_localpart(raw_user: str, server_name: str) -> str:
@@ -1020,20 +1068,27 @@ class OAuthAuthorizeServlet(RestServlet):
         self.store = store
 
     async def _validate_oauth_params(
-        self, request: "SynapseRequest"
+        self,
+        request: "SynapseRequest",
+        form: Optional[Dict[str, str]] = None,
     ) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, Any]], Optional[str]]:
+        def _field(name: str, default: str = "") -> str:
+            if form and name in form and form[name] != "":
+                return str(form[name])
+            return _arg_str(request, name, default)
+
         params = {
-            "client_id": _arg_str(request, "client_id").strip(),
-            "redirect_uri": _arg_str(request, "redirect_uri").strip(),
-            "response_type": _arg_str(request, "response_type", "code").strip(),
-            "scope": _arg_str(request, "scope").strip(),
-            "state": _arg_str(request, "state"),
-            "code_challenge": _arg_str(request, "code_challenge").strip(),
-            "code_challenge_method": _arg_str(
-                request, "code_challenge_method", "S256"
+            "client_id": _field("client_id").strip(),
+            "redirect_uri": _field("redirect_uri").strip(),
+            "response_type": _field("response_type", "code").strip(),
+            "scope": _field("scope").strip(),
+            "state": _field("state"),
+            "code_challenge": _field("code_challenge").strip(),
+            "code_challenge_method": _field(
+                "code_challenge_method", "S256"
             ).strip(),
-            "prompt": _arg_str(request, "prompt").strip(),
-            "login_hint": _arg_str(request, "login_hint").strip(),
+            "prompt": _field("prompt").strip(),
+            "login_hint": _field("login_hint").strip(),
         }
         if not params["client_id"]:
             return None, None, "Thiếu tham số client_id."
@@ -1065,9 +1120,15 @@ class OAuthAuthorizeServlet(RestServlet):
         return captcha_enabled, site_key, secret_key, configured
 
     async def _verify_recaptcha(
-        self, request: "SynapseRequest", secret_key: str
+        self,
+        request: "SynapseRequest",
+        secret_key: str,
+        form: Optional[Dict[str, str]] = None,
     ) -> Optional[str]:
-        captcha_resp = _arg_str(request, "g-recaptcha-response").strip()
+        captcha_resp = (
+            (form or {}).get("g-recaptcha-response")
+            or _arg_str(request, "g-recaptcha-response")
+        ).strip()
         if not captcha_resp:
             return "Vui lòng tích xác nhận tôi không phải người máy (reCAPTCHA)."
         try:
@@ -1087,9 +1148,21 @@ class OAuthAuthorizeServlet(RestServlet):
             logger.exception("STAFF OAuth2: reCAPTCHA verification failed")
             return "Không thể kết nối dịch vụ kiểm tra reCAPTCHA, vui lòng thử lại."
 
-    async def on_GET(self, request: "SynapseRequest") -> None:
+    async def on_OPTIONS(
+        self, request: "SynapseRequest"
+    ) -> Tuple[int, JsonDict]:
+        set_cors_headers(request)
+        return 204, {}
+
+    async def on_GET(
+        self, request: "SynapseRequest"
+    ) -> Optional[Tuple[int, JsonDict]]:
+        set_cors_headers(request)
+        wants_json = _wants_json_response(request)
         params, _, err = await self._validate_oauth_params(request)
         if err or params is None:
+            if wants_json:
+                return 400, {"ok": False, "fatal": True, "error": err or "Yêu cầu OAuth2 không hợp lệ."}
             respond_with_html(
                 request,
                 400,
@@ -1113,6 +1186,17 @@ class OAuthAuthorizeServlet(RestServlet):
         elif is_create_prompt and reg_enabled and captcha_enabled and not captcha_configured:
             warn = "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
 
+        if wants_json:
+            return 200, {
+                "ok": True,
+                "mode": mode,
+                "reg_enabled": reg_enabled,
+                "captcha_enabled": bool(captcha_enabled and captcha_configured),
+                "recaptcha_site_key": site_key if captcha_configured else "",
+                "username": initial_user,
+                "warning": warn,
+            }
+
         page = _render_authorize_page(
             server_name=self.hs.hostname,
             mode=mode,
@@ -1126,9 +1210,16 @@ class OAuthAuthorizeServlet(RestServlet):
         respond_with_html(request, 200, page)
         return None
 
-    async def on_POST(self, request: "SynapseRequest") -> None:
-        params, client, err = await self._validate_oauth_params(request)
+    async def on_POST(
+        self, request: "SynapseRequest"
+    ) -> Optional[Tuple[int, JsonDict]]:
+        set_cors_headers(request)
+        form = _parse_form_or_json(request)
+        wants_json = _wants_json_response(request, form)
+        params, client, err = await self._validate_oauth_params(request, form)
         if err or params is None or client is None:
+            if wants_json:
+                return 400, {"ok": False, "fatal": True, "error": err or "Yêu cầu OAuth2 không hợp lệ."}
             respond_with_html(
                 request,
                 400,
@@ -1140,16 +1231,22 @@ class OAuthAuthorizeServlet(RestServlet):
         captcha_enabled, site_key, secret_key, captcha_configured = (
             self._captcha_settings()
         )
-        form_mode = _arg_str(request, "form_mode", "login").strip()
+        form_mode = (form.get("form_mode") or _arg_str(request, "form_mode", "login")).strip()
         if form_mode not in ("login", "register"):
             form_mode = "login"
 
-        raw_username = _arg_str(request, "username").strip()
+        raw_username = (form.get("username") or _arg_str(request, "username")).strip()
         localpart = _normalize_localpart(raw_username, self.hs.hostname)
-        password = _arg_str(request, "password")
-        password_confirm = _arg_str(request, "password_confirm")
+        password = form.get("password") if "password" in form else _arg_str(request, "password")
+        password_confirm = (
+            form.get("password_confirm")
+            if "password_confirm" in form
+            else _arg_str(request, "password_confirm")
+        )
 
-        def _render_err(message: str) -> None:
+        def _fail(message: str) -> Optional[Tuple[int, JsonDict]]:
+            if wants_json:
+                return 200, {"ok": False, "error": message}
             page = _render_authorize_page(
                 server_name=self.hs.hostname,
                 mode=form_mode,
@@ -1161,13 +1258,12 @@ class OAuthAuthorizeServlet(RestServlet):
                 error_msg=message,
             )
             respond_with_html(request, 200, page)
+            return None
 
         if not localpart or not password:
-            _render_err("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.")
-            return None
+            return _fail("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.")
         if len(password) < 6 or len(password) > 128:
-            _render_err("Mật khẩu phải có độ dài từ 6 đến 128 ký tự.")
-            return None
+            return _fail("Mật khẩu phải có độ dài từ 6 đến 128 ký tự.")
 
         auth_handler = self.hs.get_auth_handler()
         reg_handler = self.hs.get_registration_handler()
@@ -1175,24 +1271,19 @@ class OAuthAuthorizeServlet(RestServlet):
 
         if form_mode == "register":
             if not reg_enabled:
-                _render_err("Máy chủ hiện đã đóng tự đăng ký tài khoản mới.")
-                return None
+                return _fail("Máy chủ hiện đã đóng tự đăng ký tài khoản mới.")
             if len(localpart) < 3 or len(localpart) > 32:
-                _render_err("Tên đăng nhập phải có độ dài từ 3 đến 32 ký tự.")
-                return None
+                return _fail("Tên đăng nhập phải có độ dài từ 3 đến 32 ký tự.")
             if password != password_confirm:
-                _render_err("Mật khẩu nhập lại không khớp.")
-                return None
+                return _fail("Mật khẩu nhập lại không khớp.")
             if captcha_enabled:
                 if not captcha_configured:
-                    _render_err(
+                    return _fail(
                         "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
                     )
-                    return None
-                cap_err = await self._verify_recaptcha(request, secret_key)
+                cap_err = await self._verify_recaptcha(request, secret_key, form)
                 if cap_err:
-                    _render_err(cap_err)
-                    return None
+                    return _fail(cap_err)
 
             try:
                 # Apply Synapse's registration rate limiter per client IP
@@ -1200,8 +1291,7 @@ class OAuthAuthorizeServlet(RestServlet):
                     None, request.getClientIP()
                 )
             except SynapseError as e:
-                _render_err(_friendly_synapse_error(e))
-                return None
+                return _fail(_friendly_synapse_error(e))
             except Exception:
                 pass
 
@@ -1213,12 +1303,10 @@ class OAuthAuthorizeServlet(RestServlet):
                     password_hash=pw_hash,
                 )
             except SynapseError as e:
-                _render_err(_friendly_synapse_error(e))
-                return None
+                return _fail(_friendly_synapse_error(e))
             except Exception:
                 logger.exception("STAFF OAuth2: registration failed for %r", localpart)
-                _render_err("Đã xảy ra lỗi khi tạo tài khoản, vui lòng thử lại.")
-                return None
+                return _fail("Đã xảy ra lỗi khi tạo tài khoản, vui lòng thử lại.")
         else:
             try:
                 user_id, _ = await auth_handler.validate_login(
@@ -1230,12 +1318,10 @@ class OAuthAuthorizeServlet(RestServlet):
                     ratelimit=True,
                 )
             except (LoginError, SynapseError) as e:
-                _render_err(_friendly_synapse_error(e))
-                return None
+                return _fail(_friendly_synapse_error(e))
             except Exception:
                 logger.exception("STAFF OAuth2: login failed for %r", localpart)
-                _render_err("Không thể đăng nhập lúc này, vui lòng thử lại.")
-                return None
+                return _fail("Không thể đăng nhập lúc này, vui lòng thử lại.")
 
         assert user_id is not None
         requested_device_id = extract_device_id_from_scope(params["scope"])
@@ -1253,8 +1339,7 @@ class OAuthAuthorizeServlet(RestServlet):
                 user_id,
                 requested_device_id,
             )
-            _render_err("Không thể khởi tạo phiên thiết bị, vui lòng thử lại.")
-            return None
+            return _fail("Không thể khởi tạo phiên thiết bị, vui lòng thử lại.")
 
         raw_code = secrets.token_urlsafe(32)
         code_hash = _sha256_hex(raw_code)
@@ -1285,6 +1370,8 @@ class OAuthAuthorizeServlet(RestServlet):
             device_id,
             params["client_id"],
         )
+        if wants_json:
+            return 200, {"ok": True, "redirect_uri": target_url}
         respond_with_redirect(request, target_url.encode("utf-8"), statusCode=303)
         return None
 
@@ -1597,25 +1684,47 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
 </body>
 </html>"""
 
+    async def on_OPTIONS(
+        self, request: "SynapseRequest"
+    ) -> Tuple[int, JsonDict]:
+        set_cors_headers(request)
+        return 204, {}
+
     async def on_GET(self, request: "SynapseRequest") -> None:
+        set_cors_headers(request)
         respond_with_html(request, 200, self._render())
         return None
 
-    async def on_POST(self, request: "SynapseRequest") -> None:
-        localpart = _normalize_localpart(_arg_str(request, "username"), self.hs.hostname)
-        old_pw = _arg_str(request, "old_password")
-        new_pw = _arg_str(request, "new_password")
-        confirm_pw = _arg_str(request, "new_password_confirm")
+    async def on_POST(
+        self, request: "SynapseRequest"
+    ) -> Optional[Tuple[int, JsonDict]]:
+        set_cors_headers(request)
+        form = _parse_form_or_json(request)
+        wants_json = _wants_json_response(request, form)
+        localpart = _normalize_localpart(
+            form.get("username") or _arg_str(request, "username"),
+            self.hs.hostname,
+        )
+        old_pw = form.get("old_password") if "old_password" in form else _arg_str(request, "old_password")
+        new_pw = form.get("new_password") if "new_password" in form else _arg_str(request, "new_password")
+        confirm_pw = (
+            form.get("new_password_confirm")
+            if "new_password_confirm" in form
+            else _arg_str(request, "new_password_confirm")
+        )
+
+        def _acct_resp(msg: str, ok: bool = False) -> Optional[Tuple[int, JsonDict]]:
+            if wants_json:
+                return 200, {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
+            respond_with_html(request, 200, self._render(msg, ok=ok, username=localpart))
+            return None
 
         if not localpart or not old_pw or not new_pw:
-            respond_with_html(request, 200, self._render("Vui lòng điền đầy đủ thông tin.", username=localpart))
-            return None
-        if len(new_pw) < 6:
-            respond_with_html(request, 200, self._render("Mật khẩu mới phải có ít nhất 6 ký tự.", username=localpart))
-            return None
+            return _acct_resp("Vui lòng điền đầy đủ thông tin.")
+        if len(new_pw) < 6 or len(new_pw) > 128:
+            return _acct_resp("Mật khẩu mới phải có từ 6 đến 128 ký tự.")
         if new_pw != confirm_pw:
-            respond_with_html(request, 200, self._render("Mật khẩu mới nhập lại không khớp.", username=localpart))
-            return None
+            return _acct_resp("Mật khẩu mới nhập lại không khớp.")
 
         auth_handler = self.hs.get_auth_handler()
         try:
@@ -1631,25 +1740,12 @@ document.getElementById('acct-form').addEventListener('submit', function(ev) {{
             await self.hs.get_set_password_handler().set_password(
                 user_id, pw_hash, logout_devices=False
             )
-            respond_with_html(
-                request,
-                200,
-                self._render("Đã cập nhật mật khẩu thành công!", ok=True, username=localpart),
-            )
+            return _acct_resp("Đã cập nhật mật khẩu thành công!", ok=True)
         except (LoginError, SynapseError) as e:
-            respond_with_html(
-                request,
-                200,
-                self._render(_friendly_synapse_error(e), username=localpart),
-            )
+            return _acct_resp(_friendly_synapse_error(e))
         except Exception:
             logger.exception("STAFF OAuth2: password change failed for %r", localpart)
-            respond_with_html(
-                request,
-                200,
-                self._render("Không thể đổi mật khẩu lúc này, vui lòng thử lại.", username=localpart),
-            )
-        return None
+            return _acct_resp("Không thể đổi mật khẩu lúc này, vui lòng thử lại.")
 
 
 def register_oauth_servlets(
