@@ -2016,14 +2016,36 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
             try:
                 servlet = StaffUserClientTypeServlet(hs, store)
 
-                def _mk_req(q_args: dict[str, str]):
+                def _mk_req(
+                    q_args: dict[str, str], *, staff_client: bool = True
+                ):
                     return SimpleNamespace(
                         args={
                             k.encode(): [v.encode()] for k, v in q_args.items()
                         },
                         setHeader=lambda *a: None,
-                        getHeader=lambda *a: None,
+                        getHeader=lambda h: (
+                            b"1"
+                            if (
+                                staff_client
+                                and h
+                                in (
+                                    b"X-STAFF-Client",
+                                    b"x-staff-client",
+                                    "X-STAFF-Client",
+                                    "x-staff-client",
+                                )
+                            )
+                            else None
+                        ),
                     )
+
+                # Missing X-STAFF-Client header -> strictly rejected 403 even with valid token
+                with self.assertRaises(SynapseError) as ctx_no_hdr:
+                    await servlet.on_GET(
+                        _mk_req({"room_id": "!dm_cls:test"}, staff_client=False)
+                    )
+                self.assertEqual(ctx_no_hdr.exception.code, 403)
 
                 _CLIENT_INFO_CACHE.clear()
                 code_dm, res_dm = await servlet.on_GET(
@@ -2043,7 +2065,7 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
                 self.assertFalse(res_grp["calls_allowed"])
                 self.assertEqual(res_grp["recommended_call"], "disabled")
 
-                # Unprivileged outsider querying a room they are not in -> 403
+                # Unprivileged outsider spoofing X-STAFF-Client querying a room they are not in -> 403
                 hs.get_auth = lambda: SimpleNamespace(
                     get_user_by_req=AsyncMock(
                         return_value=SimpleNamespace(
@@ -2056,6 +2078,23 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
                 with self.assertRaises(SynapseError) as ctx403:
                     await servlet.on_GET(_mk_req({"room_id": "!dm_cls:test"}))
                 self.assertEqual(ctx403.exception.code, 403)
+
+                # Non-staff user spoofing X-STAFF-Client who ONLY shares a group room (!grp1:test)
+                # with @cls_user:test MUST NOT be allowed to query ?user_id=@cls_user:test -> 403!
+                hs.get_auth = lambda: SimpleNamespace(
+                    get_user_by_req=AsyncMock(
+                        return_value=SimpleNamespace(
+                            user=SimpleNamespace(
+                                to_string=lambda: "@amzadr:test"
+                            )
+                        )
+                    )
+                )
+                with self.assertRaises(SynapseError) as ctx_grp_peer:
+                    await servlet.on_GET(
+                        _mk_req({"user_id": "@cls_user:test"})
+                    )
+                self.assertEqual(ctx_grp_peer.exception.code, 403)
             finally:
                 rest_client_type.is_group_room = orig_is_group
         finally:

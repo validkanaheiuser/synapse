@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from synapse.api.errors import Codes, SynapseError
 from synapse.http.servlet import parse_string
 from synapse.staff_filter import (
-    has_staff_header,
     is_group_room,
+    is_staff_client_http_request,
     is_user_in_room,
     unmask_user_id,
 )
@@ -119,14 +119,19 @@ class StaffUserClientTypeServlet(StaffRestServlet):
     async def on_GET(self, request: Any) -> Tuple[int, JsonDict]:
         _set_cors_headers(request)
 
+        # Strictly restricted to the STAFF desktop client (`X-STAFF-Client: 1`)
+        if not is_staff_client_http_request(request, self.hs):
+            raise SynapseError(
+                403, "Staff client required", Codes.FORBIDDEN
+            )
+
         requester = await self.hs.get_auth().get_user_by_req(
             request, allow_guest=False
         )
         caller_uid = requester.user.to_string()
-        is_privileged = (
+        is_allowlisted_staff = bool(
             self.store.is_staff_user(caller_uid)
             or await self.store.is_staff_user_fresh(caller_uid)
-            or has_staff_header(request)
         )
 
         room_id = parse_string(request, "room_id")
@@ -144,7 +149,7 @@ class StaffUserClientTypeServlet(StaffRestServlet):
                 raise SynapseError(
                     400, "room_id must be a valid Matrix room ID", Codes.INVALID_PARAM
                 )
-            if not is_privileged and not await is_user_in_room(
+            if not is_allowlisted_staff and not await is_user_in_room(
                 self.hs, room_id, caller_uid
             ):
                 raise SynapseError(
@@ -166,6 +171,14 @@ class StaffUserClientTypeServlet(StaffRestServlet):
                 if not UserID.is_valid(cand):
                     raise SynapseError(
                         400, "Invalid user_id parameter", Codes.INVALID_PARAM
+                    )
+                if not is_allowlisted_staff and not await is_user_in_room(
+                    self.hs, room_id, cand
+                ):
+                    raise SynapseError(
+                        403,
+                        "Target user is not a joined member of this DM",
+                        Codes.FORBIDDEN,
                     )
                 target_uid = cand
             else:
@@ -204,11 +217,17 @@ class StaffUserClientTypeServlet(StaffRestServlet):
         if not UserID.is_valid(target_uid):
             raise SynapseError(400, "Invalid user_id parameter", Codes.INVALID_PARAM)
 
-        if not is_privileged and target_uid != caller_uid:
+        if not is_allowlisted_staff and target_uid != caller_uid:
             main_store = self.hs.get_datastores().main
             caller_rooms = set(await main_store.get_rooms_for_user(caller_uid))
             target_rooms = set(await main_store.get_rooms_for_user(target_uid))
-            if not (caller_rooms & target_rooms):
+            shared_rooms = sorted(caller_rooms & target_rooms)
+            has_shared_dm = False
+            for s_rid in shared_rooms:
+                if not await is_group_room(self.hs, s_rid):
+                    has_shared_dm = True
+                    break
+            if not has_shared_dm:
                 raise SynapseError(
                     403,
                     "Not authorized to query client type for this user",
