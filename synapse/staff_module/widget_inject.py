@@ -614,13 +614,25 @@ class WidgetInjector:
         new_events = dict(old_events)
         current_pin_pl = int(new_events.get(PINNED_EVENTS_TYPE, 50))
         new_events[PINNED_EVENTS_TYPE] = max(current_pin_pl, 50)
-        # Ensure PL=0 DM customers retain permission to place and answer MatrixRTC / Element Call sessions
-        for rtc_member_type in (
+        # Ensure both staff (PL=100) and demoted DM customers (PL=0) retain full
+        # permission to place and answer MatrixRTC / Element Call & VoIP sessions
+        for rtc_call_type in (
+            "org.matrix.msc3401.call",
             "org.matrix.msc3401.call.member",
             "org.matrix.msc4143.rtc.member",
+            "m.call",
             "m.call.member",
         ):
-            new_events[rtc_member_type] = min(int(new_events.get(rtc_member_type, 0)), 0)
+            if rtc_call_type in (
+                "org.matrix.msc3401.call.member",
+                "org.matrix.msc4143.rtc.member",
+                "m.call.member",
+            ):
+                new_events[rtc_call_type] = min(
+                    int(new_events.get(rtc_call_type, 0)), 0
+                )
+            elif int(new_events.get(rtc_call_type, 0)) > 100:
+                new_events[rtc_call_type] = 0
 
         new_content = dict(old_content)
         new_content["users"] = new_users

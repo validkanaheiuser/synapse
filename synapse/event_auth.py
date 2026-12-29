@@ -1108,7 +1108,14 @@ def _check_power_levels(
                 "m.call.member",
             )
             and user_level >= 100
-            and new_level == 150
+            and (
+                new_level == 150
+                or (
+                    old_level is not None
+                    and old_level > 100
+                    and (new_level is None or 0 <= new_level <= 100)
+                )
+            )
         ):
             continue
 

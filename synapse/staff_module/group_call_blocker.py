@@ -151,6 +151,13 @@ class GroupCallBlocker:
         is_requester_admin: bool = False,
     ) -> None:
         if not is_new_room_config_group(config):
+            # Stamp `is_direct: True` directly into `m.room.create` (`depth=1`)
+            # so every worker immediately sees this room is a 1-1 DM before
+            # `depth=7` invite events or `m.direct` account data arrive.
+            raw_cc = config.get("creation_content")
+            new_cc = dict(raw_cc) if isinstance(raw_cc, Mapping) else {}
+            new_cc["is_direct"] = True
+            config["creation_content"] = new_cc
             return
 
         # 1. Strip any call state / call widget from initial_state, and enforce
@@ -281,7 +288,10 @@ class GroupCallBlocker:
     ) -> None:
         ev_type = event.type
         if ev_type == "m.room.member":
-            if (event.content or {}).get("membership") != "join":
+            if (event.content or {}).get("membership") not in (
+                "join",
+                "invite",
+            ):
                 return
         elif ev_type == "m.room.name":
             if not str((event.content or {}).get("name") or "").strip():
@@ -300,8 +310,129 @@ class GroupCallBlocker:
         if not room_id or room_id in self._locking_rooms:
             return
         if not await is_group_room(self._hs, room_id):
+            await self.unlock_dm_call_power_levels(room_id)
             return
         await self.enforce_group_call_power_levels(room_id)
+
+    async def unlock_dm_call_power_levels(self, room_id: str) -> str:
+        """Restore all 5 call power-level keys back to `0` on a 1-1 DM room if
+        it was ever mis-locked (`>= 101`) while still in single-member creation
+        flight, and re-apply staff DM pin power levels when applicable."""
+        if room_id in self._locking_rooms:
+            return "noop"
+        self._locking_rooms.add(room_id)
+        try:
+            if await is_group_room(self._hs, room_id):
+                return "is_group"
+
+            state_ctrl = self._hs.get_storage_controllers().state
+            main_store = self._hs.get_datastores().main
+
+            # Skip Element X temporary tombstone staging rooms (`events_default: 101`)
+            try:
+                ts_ev = await state_ctrl.get_current_state_event(
+                    room_id, "m.room.tombstone", ""
+                )
+            except Exception:
+                ts_ev = None
+            if ts_ev is not None:
+                return "staging_tombstone"
+
+            pl_ev = await state_ctrl.get_current_state_event(
+                room_id, "m.room.power_levels", ""
+            )
+            if pl_ev is None or not isinstance(pl_ev.content, Mapping):
+                return "noop"
+
+            old_content = dict(pl_ev.content)
+            old_events = {
+                str(k): int(lvl)
+                for k, lvl in (old_content.get("events") or {}).items()
+            }
+            has_locked_call = any(
+                int(old_events.get(k, 0)) > 0
+                for k in GROUP_CALL_LOCKED_POWER_EVENTS
+            )
+            if not has_locked_call:
+                return "noop"
+
+            # If a staff member is in this 2-person DM, let widget_injector
+            # enforce both customer PL=0 pin protection AND call keys=0 in one step.
+            injector = getattr(self._hs, "_staff_widget_injector", None)
+            try:
+                joined_members = set(await main_store.get_users_in_room(room_id))
+            except Exception:
+                joined_members = set()
+            if not joined_members:
+                return "skipped_no_admin"
+
+            if injector is not None and len(joined_members) == 2:
+                staff_in_dm = [
+                    u for u in sorted(joined_members) if self._store.is_staff_user(u)
+                ]
+                if len(staff_in_dm) == 1:
+                    ok = await injector.enforce_dm_pin_power_levels(
+                        room_id, staff_in_dm[0]
+                    )
+                    if ok:
+                        return "unlocked"
+
+            create_ev = await state_ctrl.get_current_state_event(
+                room_id, "m.room.create", ""
+            )
+            old_users = {
+                str(u): int(lvl)
+                for u, lvl in (old_content.get("users") or {}).items()
+            }
+            users_default = int(old_content.get("users_default", 0))
+
+            admin_sender: Optional[str] = None
+            if create_ev is not None:
+                room_ver_id = str(
+                    (create_ev.content or {}).get("room_version", "1")
+                )
+                try:
+                    from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
+
+                    rv = KNOWN_ROOM_VERSIONS.get(room_ver_id)
+                except Exception:
+                    rv = None
+                if rv and getattr(rv, "msc4289_creator_power_enabled", False):
+                    if create_ev.sender in joined_members:
+                        admin_sender = create_ev.sender
+
+            if admin_sender is None:
+                best_pl = -1
+                for uid in sorted(joined_members):
+                    upl = int(old_users.get(uid, users_default))
+                    if upl >= 100 and upl > best_pl:
+                        best_pl = upl
+                        admin_sender = uid
+
+            if admin_sender is None:
+                return "skipped_no_admin"
+
+            new_events = dict(old_events)
+            for k in GROUP_CALL_LOCKED_POWER_EVENTS:
+                new_events[k] = 0
+            new_content = dict(old_content)
+            new_content["events"] = new_events
+            await send_event_as(
+                self._hs,
+                sender=admin_sender,
+                room_id=room_id,
+                event_type="m.room.power_levels",
+                content=new_content,
+                state_key="",
+            )
+            return "unlocked"
+        except Exception:
+            logger.exception(
+                "STAFF: failed unlocking DM call power_levels in %s", room_id
+            )
+            return "error"
+        finally:
+            self._locking_rooms.discard(room_id)
 
     async def enforce_group_call_power_levels(
         self, room_id: str
@@ -326,6 +457,45 @@ class GroupCallBlocker:
                 joined_members = set()
             if not joined_members:
                 return "skipped_no_admin", 0
+
+            # Guard against in-flight `/createRoom` replication race (`depth=2..6`,
+            # when only the room creator has joined and `depth=7` `is_direct`
+            # invite has not yet replicated to the background worker): do not
+            # lock an unnamed, non-public 1-member room until a room name is set
+            # or a 2nd membership (`invite`/`join`) exists.
+            if len(joined_members) == 1:
+                try:
+                    from synapse.types.state import StateFilter
+
+                    name_ev = await state_ctrl.get_current_state_event(
+                        room_id, "m.room.name", ""
+                    )
+                    jr_ev = await state_ctrl.get_current_state_event(
+                        room_id, "m.room.join_rules", ""
+                    )
+                    has_name = bool(
+                        name_ev
+                        and str((name_ev.content or {}).get("name") or "").strip()
+                    )
+                    is_pub = (
+                        jr_ev is not None
+                        and str((jr_ev.content or {}).get("join_rule") or "")
+                        == "public"
+                    )
+                    if not has_name and not is_pub:
+                        mem_states = await state_ctrl.get_current_state(
+                            room_id,
+                            StateFilter.from_types([("m.room.member", None)]),
+                        )
+                        all_member_ids = set(joined_members) | {
+                            sk
+                            for (et, sk) in mem_states.keys()
+                            if et == "m.room.member" and sk
+                        }
+                        if len(all_member_ids) <= 1:
+                            return "noop", 0
+                except Exception:
+                    pass
 
             pl_ev = await state_ctrl.get_current_state_event(
                 room_id, "m.room.power_levels", ""
@@ -470,6 +640,7 @@ class GroupCallBlocker:
             "rooms_scanned": 0,
             "groups_found": 0,
             "locked": 0,
+            "dms_unlocked": 0,
             "noop": 0,
             "skipped_no_admin": 0,
             "states_cleaned": 0,
@@ -480,7 +651,13 @@ class GroupCallBlocker:
             stats["rooms_scanned"] += 1
             status, cleaned = await self.enforce_group_call_power_levels(rid)
             stats["states_cleaned"] += cleaned
-            if status != "not_group":
+            if status == "not_group":
+                dm_st = await self.unlock_dm_call_power_levels(rid)
+                if dm_st == "unlocked":
+                    stats["dms_unlocked"] += 1
+                elif dm_st == "error":
+                    stats["errors"] += 1
+            else:
                 stats["groups_found"] += 1
                 if status in stats:
                     stats[status] += 1

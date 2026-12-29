@@ -2283,6 +2283,7 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
             ],
             0,
         )
+        self.assertTrue(dm_cfg["creation_content"]["is_direct"])
 
         # 3. Backfill / enforce_group_call_power_levels + check_event_allowed
         orig_is_grp = group_call_blocker.is_group_room
@@ -2416,6 +2417,26 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
             )
             ok_unlock, _ = await blocker.check_event_allowed(unlock_attempt)
             self.assertFalse(ok_unlock)
+
+            # Mis-locked 1-1 DM room (`!dm:test`) with 150 call keys is unlocked back to 0!
+            state_by_room[("!dm:test", "m.room.power_levels", "")] = _fake_event(
+                "$dm_pl_bad",
+                "m.room.power_levels",
+                "@admin:test",
+                {
+                    "users": {"@admin:test": 100, "@peer:test": 100},
+                    "events": {k: 150 for k in GROUP_CALL_LOCKED_POWER_EVENTS},
+                },
+                state_key="",
+                room_id="!dm:test",
+            )
+            dm_unlock_res = await blocker.unlock_dm_call_power_levels("!dm:test")
+            self.assertEqual(dm_unlock_res, "unlocked")
+            healed_dm_pl = state_by_room[
+                ("!dm:test", "m.room.power_levels", "")
+            ].content
+            for k in GROUP_CALL_LOCKED_POWER_EVENTS:
+                self.assertEqual(healed_dm_pl["events"][k], 0)
         finally:
             group_call_blocker.is_group_room = orig_is_grp
             group_call_blocker.send_event_as = orig_send
