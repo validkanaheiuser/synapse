@@ -39,6 +39,8 @@ class StaffStore:
         self._non_staff_checked_ts: Dict[str, int] = {}
         self._user_classic_touch_ms: Dict[str, int] = {}
         self._user_elementx_touch_ms: Dict[str, int] = {}
+        self._user_desktop_new_touch_ms: Dict[str, int] = {}
+        self._user_last_client_kind: Dict[str, str] = {}
         self._stealth_original_event_ids: Set[str] = set()
         self._stealth_redaction_event_ids: Set[str] = set()
         self._staff_edit_event_ids: Set[str] = set()
@@ -163,9 +165,24 @@ class StaffStore:
                 "CREATE TABLE IF NOT EXISTS staff_user_client_modes ("
                 "    user_id TEXT PRIMARY KEY,"
                 "    classic_last_ts BIGINT NOT NULL DEFAULT 0,"
-                "    elementx_last_ts BIGINT NOT NULL DEFAULT 0"
+                "    elementx_last_ts BIGINT NOT NULL DEFAULT 0,"
+                "    desktop_new_last_ts BIGINT NOT NULL DEFAULT 0"
                 ")"
             )
+            try:
+                txn.execute(
+                    "ALTER TABLE staff_user_client_modes "
+                    "ADD COLUMN IF NOT EXISTS desktop_new_last_ts BIGINT NOT NULL DEFAULT 0"
+                )
+            except Exception:
+                pass
+            try:
+                txn.execute(
+                    "CREATE INDEX IF NOT EXISTS staff_oauth2_refresh_user_device_idx "
+                    "ON staff_oauth2_refresh_tokens (user_id, device_id)"
+                )
+            except Exception:
+                pass
             txn.execute(
                 "CREATE TABLE IF NOT EXISTS staff_media_replacements ("
                 "    old_media_id TEXT PRIMARY KEY,"
@@ -2066,27 +2083,39 @@ class StaffStore:
         ]
 
     # ---------------------------------------------------- client mode tracking
-    def touch_user_client_mode(self, user_id: str, client_kind: str) -> None:
-        """Throttled (once per 10 min per user/worker) client-type tracker.
+    def _client_touch_cache_for(self, client_kind: str) -> Dict[str, int]:
+        if client_kind == "elementx":
+            return self._user_elementx_touch_ms
+        if client_kind == "desktop_new":
+            return self._user_desktop_new_touch_ms
+        return self._user_classic_touch_ms
 
-        Called from `SyncRestServlet` (`"classic"`) and `SlidingSyncRestServlet`
-        (`"elementx"`).  Costs O(1) dict lookup on hot sync paths and persists
-        asynchronously in the background when due.
+    def touch_user_client_mode(
+        self, user_id: str, client_kind: str, *, force: bool = False
+    ) -> None:
+        """Low-overhead client-type tracker (`0 ms` on initial sync / client
+        switch, `30 s` RAM throttle during steady-state polling).
+
+        Called from `SyncRestServlet` (`"desktop_new"` / `"classic"`),
+        `SlidingSyncRestServlet` (`"elementx"`), and OAuth2 token refresh.
+        Costs O(1) dict lookup on hot sync paths and persists asynchronously
+        in the background when due.
         """
-        if not user_id or client_kind not in ("classic", "elementx"):
+        if not user_id or client_kind not in ("classic", "elementx", "desktop_new"):
             return
         now_ms = _now_ms()
-        cache = (
-            self._user_elementx_touch_ms
-            if client_kind == "elementx"
-            else self._user_classic_touch_ms
-        )
+        cache = self._client_touch_cache_for(client_kind)
+        last_kind = self._user_last_client_kind.get(user_id)
+        switched = last_kind is not None and last_kind != client_kind
         prev_ms = cache.get(user_id)
-        if prev_ms is not None and (now_ms - prev_ms) < 600_000:
+        if not force and not switched and prev_ms is not None and (now_ms - prev_ms) < 30_000:
             return
         if len(cache) > 8192:
             cache.clear()
+        if len(self._user_last_client_kind) > 8192:
+            self._user_last_client_kind.clear()
         cache[user_id] = now_ms
+        self._user_last_client_kind[user_id] = client_kind
         try:
             self._hs.run_as_background_process(
                 "staff_record_client_mode",
@@ -2109,55 +2138,64 @@ class StaffStore:
         now_ms: Optional[int] = None,
         dual_active_window_ms: int = 3_600_000,
     ) -> None:
-        """Persist `classic_last_ts` or `elementx_last_ts` for `user_id` and
-        trigger DM reconciliation on first observation of that client OR when
-        switching back to that client after it was idle beyond
-        `dual_active_window_ms` while the other client was active."""
-        if not user_id or client_kind not in ("classic", "elementx"):
+        """Persist `classic_last_ts`, `elementx_last_ts`, or `desktop_new_last_ts`
+        for `user_id` without issuing DDL on sync workers, and trigger customer
+        DM reconciliation on first observation or switchback between Classic and
+        Element X."""
+        if not user_id or client_kind not in ("classic", "elementx", "desktop_new"):
             return
         ts = int(now_ms if now_ms is not None else _now_ms())
-        cache = (
-            self._user_elementx_touch_ms
-            if client_kind == "elementx"
-            else self._user_classic_touch_ms
-        )
+        cache = self._client_touch_cache_for(client_kind)
         cache[user_id] = ts
+        self._user_last_client_kind[user_id] = client_kind
 
-        def _upsert_txn(txn):
+        col_map = {
+            "classic": "classic_last_ts",
+            "elementx": "elementx_last_ts",
+            "desktop_new": "desktop_new_last_ts",
+        }
+        col_name = col_map[client_kind]
+
+        def _do_upsert(txn):
             txn.execute(
-                "CREATE TABLE IF NOT EXISTS staff_user_client_modes ("
-                "    user_id TEXT PRIMARY KEY,"
-                "    classic_last_ts BIGINT NOT NULL DEFAULT 0,"
-                "    elementx_last_ts BIGINT NOT NULL DEFAULT 0"
-                ")"
-            )
-            txn.execute(
-                "SELECT classic_last_ts, elementx_last_ts "
+                "SELECT classic_last_ts, elementx_last_ts, desktop_new_last_ts "
                 "FROM staff_user_client_modes WHERE user_id = ?",
                 (user_id,),
             )
             row = txn.fetchone()
-            prev_classic = int(row[0]) if row else 0
-            prev_elx = int(row[1]) if row else 0
-            if row is None:
-                c_val = ts if client_kind == "classic" else 0
-                x_val = ts if client_kind == "elementx" else 0
-                txn.execute(
-                    "INSERT INTO staff_user_client_modes (user_id, classic_last_ts, elementx_last_ts) "
-                    "VALUES (?, ?, ?)",
-                    (user_id, c_val, x_val),
-                )
-            elif client_kind == "classic":
-                txn.execute(
-                    "UPDATE staff_user_client_modes SET classic_last_ts = ? WHERE user_id = ?",
-                    (max(prev_classic, ts), user_id),
-                )
-            else:
-                txn.execute(
-                    "UPDATE staff_user_client_modes SET elementx_last_ts = ? WHERE user_id = ?",
-                    (max(prev_elx, ts), user_id),
-                )
+            prev_classic = int(row[0] or 0) if row else 0
+            prev_elx = int(row[1] or 0) if row else 0
+            c_init = ts if client_kind == "classic" else 0
+            x_init = ts if client_kind == "elementx" else 0
+            d_init = ts if client_kind == "desktop_new" else 0
+            txn.execute(
+                "INSERT INTO staff_user_client_modes "
+                "(user_id, classic_last_ts, elementx_last_ts, desktop_new_last_ts) "
+                "VALUES (?, ?, ?, ?) "
+                f"ON CONFLICT (user_id) DO UPDATE SET {col_name} = CASE "
+                f"WHEN staff_user_client_modes.{col_name} > EXCLUDED.{col_name} "
+                f"THEN staff_user_client_modes.{col_name} ELSE EXCLUDED.{col_name} END",
+                (user_id, c_init, x_init, d_init),
+            )
             return prev_classic, prev_elx
+
+        def _upsert_txn(txn):
+            try:
+                return _do_upsert(txn)
+            except Exception as exc:
+                # Bare unit-test harnesses (e.g. :memory: SQLite) may not run ensure_schema()
+                msg = str(exc).lower()
+                if "no such table" in msg or "no such column" in msg:
+                    txn.execute(
+                        "CREATE TABLE IF NOT EXISTS staff_user_client_modes ("
+                        "    user_id TEXT PRIMARY KEY,"
+                        "    classic_last_ts BIGINT NOT NULL DEFAULT 0,"
+                        "    elementx_last_ts BIGINT NOT NULL DEFAULT 0,"
+                        "    desktop_new_last_ts BIGINT NOT NULL DEFAULT 0"
+                        ")"
+                    )
+                    return _do_upsert(txn)
+                raise
 
         try:
             prev_classic, prev_elx = await self._db_pool.runInteraction(
@@ -2170,6 +2208,9 @@ class StaffStore:
                 user_id,
                 exc_info=True,
             )
+            return
+
+        if client_kind not in ("classic", "elementx"):
             return
 
         need_reconcile = (
@@ -2210,6 +2251,276 @@ class StaffStore:
                         client_kind,
                         exc_info=True,
                     )
+
+    @staticmethod
+    def _classify_device_client_family(
+        display_name: Optional[str],
+        user_agent: Optional[str],
+        is_oauth2: bool,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Classify a logged-in Matrix device into
+        `(family, human_label)` where `family` is one of
+        `'element_x'`, `'element_desktop_new'`, `'element_classic'`, or `None`."""
+        ua = (user_agent or "").strip()
+        ua_l = ua.lower()
+        dn = (display_name or "").strip()
+        dn_l = dn.lower()
+
+        if (
+            is_oauth2
+            or "element x" in ua_l
+            or "elementx" in ua_l
+            or "matrix-rust-sdk" in ua_l
+            or "matrixrustsdk" in ua_l
+            or "element x" in dn_l
+        ):
+            if (
+                "ios" in ua_l
+                or "iphone" in ua_l
+                or "ipad" in ua_l
+                or "ios" in dn_l
+                or "iphone" in dn_l
+                or "ipad" in dn_l
+            ):
+                return "element_x", "Element X (iOS)"
+            if "android" in ua_l or "android" in dn_l:
+                return "element_x", "Element X (Android)"
+            return "element_x", "Element X"
+
+        if "element-desktop-hihi/" in ua_l or "element hihi" in dn_l:
+            return "element_desktop_new", "Element Desktop (Mới)"
+
+        if ua or dn:
+            if "android" in ua_l or "matrixandroidsdk" in ua_l or "android" in dn_l:
+                return "element_classic", "Element Classic (Android)"
+            if (
+                "ios" in ua_l
+                or "iphone" in ua_l
+                or "ipad" in ua_l
+                or "ios" in dn_l
+                or "iphone" in dn_l
+            ):
+                return "element_classic", "Element Classic (iOS)"
+            if (
+                "mozilla/" in ua_l
+                or "electron/" in ua_l
+                or "chrome/" in ua_l
+                or "safari/" in ua_l
+                or "web" in dn_l
+                or "desktop" in dn_l
+            ):
+                return "element_classic", "Element Classic (Web/PC)"
+            return "element_classic", "Element Classic"
+
+        return None, None
+
+    async def resolve_user_last_client_info(
+        self, user_id: str
+    ) -> Dict[str, Any]:
+        """Resolve the most recently active client family, label, recommended
+        call protocol (`element_call`, `legacy_call`, or `unknown`), and active
+        push notification status for `user_id` using indexed PostgreSQL lookups
+        in a single database interaction."""
+        default_resp: Dict[str, Any] = {
+            "last_client_family": "unknown",
+            "client_label": "Chưa xác định",
+            "recommended_call": "unknown",
+            "last_seen_ts": 0,
+            "device_id": None,
+            "active_device_families": [],
+            "has_active_pusher": False,
+        }
+        if not user_id:
+            return default_resp
+
+        def _query_txn(txn):
+            txn.execute(
+                "SELECT device_id, display_name FROM devices WHERE user_id = ?",
+                (user_id,),
+            )
+            dev_rows = list(txn.fetchall())
+
+            latest_ip_by_dev: Dict[str, Tuple[Optional[str], int]] = {}
+            try:
+                txn.execute(
+                    "SELECT device_id, user_agent, last_seen FROM user_ips "
+                    "WHERE user_id = ? ORDER BY last_seen DESC",
+                    (user_id,),
+                )
+                for d_id, ua_val, ls_val in txn.fetchall():
+                    if d_id and d_id not in latest_ip_by_dev:
+                        latest_ip_by_dev[str(d_id)] = (
+                            str(ua_val) if ua_val is not None else None,
+                            int(ls_val or 0),
+                        )
+            except Exception:
+                pass
+
+            oauth_devs: Set[str] = set()
+            try:
+                txn.execute(
+                    "SELECT DISTINCT device_id FROM staff_oauth2_refresh_tokens "
+                    "WHERE user_id = ?",
+                    (user_id,),
+                )
+                oauth_devs = {str(r[0]) for r in txn.fetchall() if r and r[0]}
+            except Exception:
+                pass
+
+            pusher_rows: List[Tuple[str, str, Any]] = []
+            try:
+                txn.execute(
+                    "SELECT app_id, app_display_name, failing_since "
+                    "FROM pushers WHERE user_name = ?",
+                    (user_id,),
+                )
+                pusher_rows = [
+                    (str(r[0] or ""), str(r[1] or ""), r[2])
+                    for r in txn.fetchall()
+                ]
+            except Exception:
+                pass
+
+            classic_ts, elx_ts, desk_new_ts = 0, 0, 0
+            try:
+                txn.execute(
+                    "SELECT classic_last_ts, elementx_last_ts, desktop_new_last_ts "
+                    "FROM staff_user_client_modes WHERE user_id = ?",
+                    (user_id,),
+                )
+                mrow = txn.fetchone()
+                if mrow:
+                    classic_ts = int(mrow[0] or 0)
+                    elx_ts = int(mrow[1] or 0)
+                    desk_new_ts = int(mrow[2] or 0)
+            except Exception:
+                pass
+
+            return (
+                dev_rows,
+                latest_ip_by_dev,
+                oauth_devs,
+                pusher_rows,
+                (classic_ts, elx_ts, desk_new_ts),
+            )
+
+        try:
+            (
+                dev_rows,
+                latest_ip_by_dev,
+                oauth_devs,
+                pusher_rows,
+                (classic_ts, elx_ts, desk_new_ts),
+            ) = await self._db_pool.runInteraction(
+                "staff_resolve_user_last_client_info", _query_txn
+            )
+        except Exception:
+            logger.warning(
+                "STAFF: failed resolving last client info for %s",
+                user_id,
+                exc_info=True,
+            )
+            return default_resp
+
+        mode_ts_by_family: Dict[str, int] = {
+            "element_classic": classic_ts,
+            "element_x": elx_ts,
+            "element_desktop_new": desk_new_ts,
+        }
+        fallback_labels: Dict[str, str] = {
+            "element_x": "Element X",
+            "element_desktop_new": "Element Desktop (Mới)",
+            "element_classic": "Element Classic",
+        }
+
+        active_families: Set[str] = set()
+        best_dev_by_family: Dict[str, Tuple[int, str, str]] = {}
+
+        for raw_dev_id, raw_dn in dev_rows:
+            dev_id = str(raw_dev_id or "")
+            if not dev_id:
+                continue
+            ua, last_seen = latest_ip_by_dev.get(dev_id, (None, 0))
+            is_oauth = dev_id in oauth_devs
+            fam, label = self._classify_device_client_family(
+                str(raw_dn) if raw_dn is not None else None,
+                ua,
+                is_oauth,
+            )
+            if not fam or not label:
+                continue
+            active_families.add(fam)
+            prev_best = best_dev_by_family.get(fam)
+            if prev_best is None or last_seen >= prev_best[0]:
+                best_dev_by_family[fam] = (last_seen, dev_id, label)
+
+        candidate_families = (
+            active_families
+            if active_families
+            else {f for f, ts_val in mode_ts_by_family.items() if ts_val > 0}
+        )
+        if not candidate_families:
+            return default_resp
+
+        winner_family: Optional[str] = None
+        winner_ts = -1
+        for fam in ("element_x", "element_desktop_new", "element_classic"):
+            if fam not in candidate_families:
+                continue
+            dev_ts = best_dev_by_family[fam][0] if fam in best_dev_by_family else 0
+            eff_ts = max(dev_ts, mode_ts_by_family.get(fam, 0))
+            if eff_ts > winner_ts:
+                winner_ts = eff_ts
+                winner_family = fam
+
+        if not winner_family:
+            return default_resp
+
+        dev_tuple = best_dev_by_family.get(winner_family)
+        winner_device_id = dev_tuple[1] if dev_tuple else None
+        winner_label = (
+            dev_tuple[2]
+            if dev_tuple
+            else fallback_labels.get(winner_family, "Chưa xác định")
+        )
+
+        # Evaluate active pushers matching the winning client family
+        has_elx_pusher = False
+        has_classic_pusher = False
+        for app_id, app_dn, failing_since in pusher_rows:
+            if failing_since is not None:
+                continue
+            aid_l = app_id.lower()
+            adn_l = app_dn.lower()
+            if (
+                "element x" in adn_l
+                or "elementx" in adn_l
+                or "elementx" in aid_l
+                or aid_l.startswith("io.element")
+            ):
+                has_elx_pusher = True
+            else:
+                has_classic_pusher = True
+
+        if winner_family == "element_x":
+            has_active_pusher = has_elx_pusher
+            recommended_call = "element_call"
+        elif winner_family == "element_desktop_new":
+            has_active_pusher = True
+            recommended_call = "element_call"
+        else:
+            has_active_pusher = has_classic_pusher or has_elx_pusher
+            recommended_call = "legacy_call"
+
+        return {
+            "last_client_family": winner_family,
+            "client_label": winner_label,
+            "recommended_call": recommended_call,
+            "last_seen_ts": max(winner_ts, 0),
+            "device_id": winner_device_id,
+            "active_device_families": sorted(active_families),
+            "has_active_pusher": has_active_pusher,
+        }
 
     async def get_user_client_timestamps(self, user_id: str) -> Tuple[int, int]:
         """Return `(classic_last_ts, elementx_last_ts)` for `user_id`."""

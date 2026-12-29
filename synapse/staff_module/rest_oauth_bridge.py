@@ -2262,6 +2262,9 @@ class OAuthTokenServlet(RestServlet):
                 access_token=rt_row["access_token"],
                 scope=rt_row["scope"],
             )
+            touch_mode_fn = getattr(self.store, "touch_user_client_mode", None)
+            if callable(touch_mode_fn):
+                touch_mode_fn(rt_row["user_id"], "elementx", force=True)
             return 200, {
                 "access_token": rt_row["access_token"],
                 "token_type": "Bearer",

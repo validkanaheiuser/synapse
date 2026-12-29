@@ -1629,28 +1629,55 @@ class RoomCreationHandler:
             )
             events_to_send.append((power_event, power_context))
         else:
+            staff_cfg = getattr(self.hs.config, "staff", None)
+            staff_active = bool(getattr(staff_cfg, "staff_enabled", False))
+            is_new_group_room = False
+            if staff_active:
+                has_init_name = bool(
+                    str(
+                        (initial_state.get((EventTypes.Name, "")) or {}).get(
+                            "name"
+                        )
+                        or ""
+                    ).strip()
+                )
+                is_new_group_room = (
+                    preset_config == RoomCreationPreset.PUBLIC_CHAT
+                    or room_alias is not None
+                    or bool(str(room_config.get("name") or "").strip())
+                    or has_init_name
+                    or len(invite_list) > 1
+                    or not bool(room_config.get("is_direct"))
+                )
+            call_default_pl = 150 if is_new_group_room else 0
+
             # Please update the docs for `default_power_level_content_override` when
             # updating the `events` dict below
+            default_events_pl: JsonDict = {
+                EventTypes.Name: 50,
+                EventTypes.PowerLevels: 100,
+                EventTypes.RoomHistoryVisibility: 100,
+                EventTypes.CanonicalAlias: 50,
+                EventTypes.RoomAvatar: 50,
+                EventTypes.Tombstone: 150
+                if room_version.msc4289_creator_power_enabled
+                else 100,
+                EventTypes.ServerACL: 100,
+                EventTypes.RoomEncryption: 100,
+                "org.matrix.msc3401.call.member": call_default_pl,
+                "org.matrix.msc4143.rtc.member": call_default_pl,
+                "m.call.member": call_default_pl,
+            }
+            if is_new_group_room:
+                default_events_pl["org.matrix.msc3401.call"] = 150
+                default_events_pl["m.call"] = 150
+
             power_level_content: JsonDict = {
                 "users": {creator_id: 100}
                 if not room_version.msc4289_creator_power_enabled
                 else {},
                 "users_default": 0,
-                "events": {
-                    EventTypes.Name: 50,
-                    EventTypes.PowerLevels: 100,
-                    EventTypes.RoomHistoryVisibility: 100,
-                    EventTypes.CanonicalAlias: 50,
-                    EventTypes.RoomAvatar: 50,
-                    EventTypes.Tombstone: 150
-                    if room_version.msc4289_creator_power_enabled
-                    else 100,
-                    EventTypes.ServerACL: 100,
-                    EventTypes.RoomEncryption: 100,
-                    "org.matrix.msc3401.call.member": 0,
-                    "org.matrix.msc4143.rtc.member": 0,
-                    "m.call.member": 0,
-                },
+                "events": default_events_pl,
                 "events_default": 0,
                 "state_default": 50,
                 "ban": 50,

@@ -1097,6 +1097,21 @@ def _check_power_levels(
                     "You don't have permission to remove ops level equal to your own",
                 )
 
+        if (
+            dir == "events"
+            and level_to_check
+            in (
+                "org.matrix.msc3401.call",
+                "org.matrix.msc3401.call.member",
+                "org.matrix.msc4143.rtc.member",
+                "m.call",
+                "m.call.member",
+            )
+            and user_level >= 100
+            and new_level == 150
+        ):
+            continue
+
         # Check if the old and new levels are greater than the user level
         # (if defined)
         old_level_too_big = old_level is not None and old_level > user_level

@@ -1775,5 +1775,587 @@ class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):
         mem_conn.close()
 
 
+class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
+    async def test_resolve_user_last_client_info_and_user_client_type_endpoint(
+        self,
+    ) -> None:
+        import sqlite3
+        from synapse.api.errors import SynapseError
+        from synapse.staff_module import rest_client_type
+        from synapse.staff_module.rest_client_type import (
+            StaffUserClientTypeServlet,
+            _CLIENT_INFO_CACHE,
+        )
+        from synapse.staff_module.store import StaffStore
+
+        _CLIENT_INFO_CACHE.clear()
+        mem_conn = sqlite3.connect(":memory:")
+        cur0 = mem_conn.cursor()
+        cur0.executescript(
+            """
+            CREATE TABLE devices (
+                user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                display_name TEXT
+            );
+            CREATE TABLE user_ips (
+                user_id TEXT NOT NULL,
+                device_id TEXT,
+                user_agent TEXT,
+                last_seen BIGINT
+            );
+            CREATE TABLE staff_oauth2_refresh_tokens (
+                refresh_hash TEXT PRIMARY KEY,
+                client_id TEXT,
+                user_id TEXT,
+                device_id TEXT,
+                access_token TEXT,
+                scope TEXT,
+                created_ts BIGINT
+            );
+            CREATE TABLE pushers (
+                user_name TEXT NOT NULL,
+                app_id TEXT,
+                app_display_name TEXT,
+                failing_since BIGINT
+            );
+            CREATE TABLE staff_user_client_modes (
+                user_id TEXT PRIMARY KEY,
+                classic_last_ts BIGINT NOT NULL DEFAULT 0,
+                elementx_last_ts BIGINT NOT NULL DEFAULT 0,
+                desktop_new_last_ts BIGINT NOT NULL DEFAULT 0
+            );
+            """
+        )
+        mem_conn.commit()
+
+        class _SqlitePool:
+            async def runInteraction(self, _desc, fn):
+                c = mem_conn.cursor()
+                res = fn(c)
+                mem_conn.commit()
+                return res
+
+        bg_tasks = []
+        room_members = {
+            "!dm_elx:test": ["@staff:test", "@amzadr:test"],
+            "!dm_cls:test": ["@staff:test", "@cls_user:test"],
+            "!grp1:test": ["@staff:test", "@amzadr:test", "@cls_user:test"],
+        }
+        hs = SimpleNamespace(
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_inject_widgets=True,
+                    staff_inject_pinned_links=True,
+                ),
+                worker=SimpleNamespace(run_background_tasks=False),
+            ),
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(
+                    db_pool=_SqlitePool(),
+                    get_users_in_room=AsyncMock(
+                        side_effect=lambda rid: room_members.get(rid, [])
+                    ),
+                    get_rooms_for_user=AsyncMock(
+                        side_effect=lambda uid: [
+                            r for r, ms in room_members.items() if uid in ms
+                        ]
+                    ),
+                )
+            ),
+            get_clock=lambda: SimpleNamespace(time_msec=lambda: 1000),
+            get_auth=lambda: SimpleNamespace(
+                get_user_by_req=AsyncMock(
+                    return_value=SimpleNamespace(
+                        user=SimpleNamespace(to_string=lambda: "@staff:test")
+                    )
+                )
+            ),
+            run_as_background_process=lambda _n, fn, *a: bg_tasks.append(
+                (fn, a)
+            ),
+        )
+        store = StaffStore(hs)
+        store.is_staff_user = lambda uid: uid == "@staff:test"
+        store.is_staff_user_fresh = AsyncMock(
+            side_effect=lambda uid: uid == "@staff:test"
+        )
+
+        try:
+            # 1. Dual-device user @amzadr:test (Classic on SM-A266B with Classic pusher,
+            #    Element X on SM-F956B WITHOUT Element X pusher)
+            c = mem_conn.cursor()
+            c.execute(
+                "INSERT INTO devices VALUES (?, ?, ?), (?, ?, ?)",
+                (
+                    "@amzadr:test",
+                    "DEV_CLS",
+                    "SM-A266B",
+                    "@amzadr:test",
+                    "DEV_ELX",
+                    "SM-F956B",
+                ),
+            )
+            c.execute(
+                "INSERT INTO user_ips VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+                (
+                    "@amzadr:test",
+                    "DEV_CLS",
+                    "Element Classic/1.6.68 (Android 16; MatrixAndroidSdk2 1.6.68)",
+                    1_000_000,
+                    "@amzadr:test",
+                    "DEV_ELX",
+                    "Element X/26.12.3 (samsung SM-F956B; Android 17; Sdk)",
+                    2_000_000,
+                ),
+            )
+            c.execute(
+                "INSERT INTO staff_oauth2_refresh_tokens VALUES ('h1', 'c1', '@amzadr:test', 'DEV_ELX', 'tok', 's', 2000000)"
+            )
+            # Only an Element Classic pusher exists -> has_active_pusher MUST be False when Element X wins!
+            c.execute(
+                "INSERT INTO pushers VALUES ('@amzadr:test', 'im.vector.app.android', 'Element Classic', NULL)"
+            )
+            # Pure Classic user @cls_user:test
+            c.execute(
+                "INSERT INTO devices VALUES ('@cls_user:test', 'D_IOS_CLS', 'iPhone')"
+            )
+            c.execute(
+                "INSERT INTO user_ips VALUES ('@cls_user:test', 'D_IOS_CLS', 'Element Classic/1.11.42 (iPhone16,2; iOS 26.2)', 1_500_000)"
+            )
+            c.execute(
+                "INSERT INTO pushers VALUES ('@cls_user:test', 'im.vector.app.ios.prod', 'Element Classic', NULL)"
+            )
+            # Staff user on Element hihi desktop
+            c.execute(
+                "INSERT INTO devices VALUES ('@staff:test', 'D_PC', 'Windows PC')"
+            )
+            c.execute(
+                "INSERT INTO user_ips VALUES ('@staff:test', 'D_PC', 'Mozilla/5.0 element-desktop-hihi/1.12.6 Electron/39.2.6', 3_000_000)"
+            )
+            mem_conn.commit()
+
+            info_amzadr = await store.resolve_user_last_client_info(
+                "@amzadr:test"
+            )
+            self.assertEqual(info_amzadr["last_client_family"], "element_x")
+            self.assertEqual(info_amzadr["client_label"], "Element X (Android)")
+            self.assertEqual(info_amzadr["recommended_call"], "element_call")
+            self.assertFalse(info_amzadr["has_active_pusher"])
+
+            # Once @amzadr enables notifications on Element X -> has_active_pusher flips True
+            c.execute(
+                "INSERT INTO pushers VALUES ('@amzadr:test', 'im.vector.app.android', 'Element X', NULL)"
+            )
+            mem_conn.commit()
+            info_amzadr2 = await store.resolve_user_last_client_info(
+                "@amzadr:test"
+            )
+            self.assertTrue(info_amzadr2["has_active_pusher"])
+
+            # If @amzadr switches back to their Classic phone (sync updates classic_last_ts=5_000_000),
+            # resolve_user_last_client_info immediately flips to element_classic -> legacy_call!
+            await store.record_user_client_mode_now(
+                "@amzadr:test", "classic", now_ms=5_000_000
+            )
+            info_amzadr_cls = await store.resolve_user_last_client_info(
+                "@amzadr:test"
+            )
+            self.assertEqual(
+                info_amzadr_cls["last_client_family"], "element_classic"
+            )
+            self.assertEqual(
+                info_amzadr_cls["recommended_call"], "legacy_call"
+            )
+
+            # Staff on Element hihi PC -> element_desktop_new -> element_call
+            await store.record_user_client_mode_now(
+                "@staff:test", "desktop_new", now_ms=6_000_000
+            )
+            info_staff = await store.resolve_user_last_client_info(
+                "@staff:test"
+            )
+            self.assertEqual(
+                info_staff["last_client_family"], "element_desktop_new"
+            )
+            self.assertEqual(info_staff["recommended_call"], "element_call")
+
+            # Test touch_user_client_mode throttle (30s steady state, 0ms immediate on switch)
+            bg_tasks.clear()
+            store.touch_user_client_mode("@u1:test", "classic")
+            self.assertEqual(len(bg_tasks), 1)
+            store.touch_user_client_mode("@u1:test", "classic")
+            self.assertEqual(len(bg_tasks), 1)  # throttled within 30s
+            store.touch_user_client_mode("@u1:test", "elementx")
+            self.assertEqual(len(bg_tasks), 2)  # immediate 0ms write on app switch!
+
+            # 2. Test StaffUserClientTypeServlet (DM vs Group & auth)
+            orig_is_group = rest_client_type.is_group_room
+            rest_client_type.is_group_room = AsyncMock(
+                side_effect=lambda _hs, rid: rid == "!grp1:test"
+            )
+            try:
+                servlet = StaffUserClientTypeServlet(hs, store)
+
+                def _mk_req(q_args: dict[str, str]):
+                    return SimpleNamespace(
+                        args={
+                            k.encode(): [v.encode()] for k, v in q_args.items()
+                        },
+                        setHeader=lambda *a: None,
+                        getHeader=lambda *a: None,
+                    )
+
+                _CLIENT_INFO_CACHE.clear()
+                code_dm, res_dm = await servlet.on_GET(
+                    _mk_req({"room_id": "!dm_cls:test"})
+                )
+                self.assertEqual(code_dm, 200)
+                self.assertEqual(res_dm["room_type"], "dm")
+                self.assertTrue(res_dm["calls_allowed"])
+                self.assertEqual(res_dm["peer_user_id"], "@cls_user:test")
+                self.assertEqual(res_dm["recommended_call"], "legacy_call")
+
+                code_grp, res_grp = await servlet.on_GET(
+                    _mk_req({"room_id": "!grp1:test"})
+                )
+                self.assertEqual(code_grp, 200)
+                self.assertEqual(res_grp["room_type"], "group")
+                self.assertFalse(res_grp["calls_allowed"])
+                self.assertEqual(res_grp["recommended_call"], "disabled")
+
+                # Unprivileged outsider querying a room they are not in -> 403
+                hs.get_auth = lambda: SimpleNamespace(
+                    get_user_by_req=AsyncMock(
+                        return_value=SimpleNamespace(
+                            user=SimpleNamespace(
+                                to_string=lambda: "@outsider:test"
+                            )
+                        )
+                    )
+                )
+                with self.assertRaises(SynapseError) as ctx403:
+                    await servlet.on_GET(_mk_req({"room_id": "!dm_cls:test"}))
+                self.assertEqual(ctx403.exception.code, 403)
+            finally:
+                rest_client_type.is_group_room = orig_is_group
+        finally:
+            mem_conn.close()
+
+    async def test_group_call_blocker_blocks_all_group_calls_and_allows_1to1_dms(
+        self,
+    ) -> None:
+        from synapse.staff_module import group_call_blocker
+        from synapse.staff_module.group_call_blocker import (
+            GROUP_CALL_LOCKED_POWER_EVENTS,
+            GROUP_CALL_LOCK_LEVEL,
+            GroupCallBlocker,
+            is_new_room_config_group,
+        )
+
+        # 1. Room creation config classification (1-1 DM vs Group)
+        self.assertFalse(
+            is_new_room_config_group(
+                {"is_direct": True, "invite": ["@peer:test"]}
+            )
+        )
+        self.assertTrue(
+            is_new_room_config_group(
+                {
+                    "is_direct": True,
+                    "invite": ["@p1:test", "@p2:test"],
+                }
+            )
+        )
+        self.assertTrue(
+            is_new_room_config_group(
+                {"name": "TEST CLASIC", "invite": ["@peer:test"]}
+            )
+        )
+        self.assertTrue(is_new_room_config_group({"preset": "public_chat"}))
+        self.assertTrue(is_new_room_config_group({}))
+
+        state_by_room: dict[tuple[str, str, str], Any] = {
+            ("!grp:test", "m.room.create", ""): _fake_event(
+                "$cr_g",
+                "m.room.create",
+                "@admin:test",
+                {"creator": "@admin:test", "room_version": "10"},
+                state_key="",
+                room_id="!grp:test",
+            ),
+            ("!grp:test", "m.room.power_levels", ""): _fake_event(
+                "$pl_g0",
+                "m.room.power_levels",
+                "@admin:test",
+                {
+                    "users": {"@admin:test": 100, "@member:test": 11},
+                    "users_default": 0,
+                    "events": {
+                        "m.room.name": 50,
+                        "org.matrix.msc3401.call.member": 0,
+                    },
+                    "state_default": 50,
+                },
+                state_key="",
+                room_id="!grp:test",
+            ),
+            ("!grp:test", "im.vector.modular.widgets", "jitsi_1"): _fake_event(
+                "$w_jitsi",
+                "im.vector.modular.widgets",
+                "@admin:test",
+                {"type": "jitsi", "url": "https://jitsi.example/room"},
+                state_key="jitsi_1",
+                room_id="!grp:test",
+            ),
+        }
+
+        forged_events: list[dict] = []
+
+        async def _fake_send_event_as(
+            _hs, sender, room_id, event_type, content, state_key=None, ratelimit=False
+        ):
+            ev = _fake_event(
+                f"$f_{len(forged_events) + 1}",
+                event_type,
+                sender,
+                content,
+                state_key=state_key,
+                room_id=room_id,
+            )
+            forged_events.append(
+                {
+                    "sender": sender,
+                    "room_id": room_id,
+                    "type": event_type,
+                    "state_key": state_key,
+                    "content": content,
+                }
+            )
+            if state_key is not None:
+                state_by_room[(room_id, event_type, state_key)] = ev
+            return ev
+
+        hs = SimpleNamespace(
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(
+                    get_users_in_room=AsyncMock(
+                        side_effect=lambda rid: (
+                            {"@admin:test", "@member:test", "@m2:test"}
+                            if rid == "!grp:test"
+                            else {"@admin:test", "@peer:test"}
+                        )
+                    )
+                )
+            ),
+            get_storage_controllers=lambda: SimpleNamespace(
+                state=SimpleNamespace(
+                    get_current_state_event=AsyncMock(
+                        side_effect=lambda rid, et, sk: state_by_room.get(
+                            (rid, et, sk)
+                        )
+                    ),
+                    get_current_state=AsyncMock(
+                        side_effect=lambda rid, _flt=None: {
+                            (et, sk): ev
+                            for (r, et, sk), ev in state_by_room.items()
+                            if r == rid
+                        }
+                    ),
+                )
+            ),
+        )
+        blocker = GroupCallBlocker(hs, SimpleNamespace())
+
+        # 2. on_create_room overrides Element Web's call.member=0 in group creation
+        #    to 150 while preserving other event keys, and leaves 1-1 DM untouched
+        grp_cfg = {
+            "name": "New Group",
+            "power_level_content_override": {
+                "events": {
+                    "m.room.name": 50,
+                    "org.matrix.msc3401.call.member": 0,
+                }
+            },
+            "initial_state": [
+                {
+                    "type": "im.vector.modular.widgets",
+                    "state_key": "j1",
+                    "content": {"type": "jitsi", "url": "https://jitsi"},
+                },
+                {
+                    "type": "m.room.topic",
+                    "state_key": "",
+                    "content": {"topic": "Welcome"},
+                },
+            ],
+        }
+        await blocker.on_create_room("@admin:test", grp_cfg)
+        self.assertEqual(
+            grp_cfg["power_level_content_override"]["events"]["m.room.name"],
+            50,
+        )
+        for k in GROUP_CALL_LOCKED_POWER_EVENTS:
+            self.assertEqual(
+                grp_cfg["power_level_content_override"]["events"][k],
+                GROUP_CALL_LOCK_LEVEL,
+            )
+        self.assertEqual(len(grp_cfg["initial_state"]), 1)
+        self.assertEqual(grp_cfg["initial_state"][0]["type"], "m.room.topic")
+
+        dm_cfg = {
+            "is_direct": True,
+            "invite": ["@peer:test"],
+            "power_level_content_override": {
+                "events": {"org.matrix.msc3401.call.member": 0}
+            },
+        }
+        await blocker.on_create_room("@admin:test", dm_cfg)
+        self.assertEqual(
+            dm_cfg["power_level_content_override"]["events"][
+                "org.matrix.msc3401.call.member"
+            ],
+            0,
+        )
+
+        # 3. Backfill / enforce_group_call_power_levels + check_event_allowed
+        orig_is_grp = group_call_blocker.is_group_room
+        orig_send = group_call_blocker.send_event_as
+        group_call_blocker.is_group_room = AsyncMock(
+            side_effect=lambda _hs, rid: rid == "!grp:test"
+        )
+        group_call_blocker.send_event_as = _fake_send_event_as
+        try:
+            # DM room is skipped untouched
+            st_dm, _ = await blocker.enforce_group_call_power_levels("!dm:test")
+            self.assertEqual(st_dm, "not_group")
+
+            # Existing group room cleans stuck Jitsi widget and raises 5 call keys to 150
+            st_grp, cleaned = await blocker.enforce_group_call_power_levels(
+                "!grp:test"
+            )
+            self.assertEqual(st_grp, "locked")
+            self.assertEqual(cleaned, 1)
+            locked_pl = state_by_room[
+                ("!grp:test", "m.room.power_levels", "")
+            ].content
+            for k in GROUP_CALL_LOCKED_POWER_EVENTS:
+                self.assertEqual(
+                    locked_pl["events"][k], GROUP_CALL_LOCK_LEVEL
+                )
+            # Second pass is an idempotent noop
+            st_grp2, cleaned2 = await blocker.enforce_group_call_power_levels(
+                "!grp:test"
+            )
+            self.assertEqual(st_grp2, "noop")
+            self.assertEqual(cleaned2, 0)
+
+            # In group room: MatrixRTC, ring notification, Legacy VoIP invite, and Jitsi widget are ALL rejected (even from PL=100 admin)
+            for bad_ev in (
+                _fake_event(
+                    "$c1",
+                    "org.matrix.msc3401.call.member",
+                    "@admin:test",
+                    {"application": "m.call"},
+                    state_key="_@admin:test_DEV_m.call",
+                    room_id="!grp:test",
+                ),
+                _fake_event(
+                    "$c2",
+                    "org.matrix.msc4075.rtc.notification",
+                    "@admin:test",
+                    {"notification_type": "ring"},
+                    room_id="!grp:test",
+                ),
+                _fake_event(
+                    "$c3",
+                    "m.call.invite",
+                    "@admin:test",
+                    {"call_id": "123"},
+                    room_id="!grp:test",
+                ),
+                _fake_event(
+                    "$c4",
+                    "im.vector.modular.widgets",
+                    "@admin:test",
+                    {"type": "jitsi", "url": "https://jitsi"},
+                    state_key="w1",
+                    room_id="!grp:test",
+                ),
+            ):
+                ok, _ = await blocker.check_event_allowed(bad_ev)
+                self.assertFalse(ok)
+
+            # In group room: custom link widgets (m.custom), empty call state cleanup, and normal messages ARE allowed
+            for good_grp_ev in (
+                _fake_event(
+                    "$g1",
+                    "im.vector.modular.widgets",
+                    "@admin:test",
+                    {"type": "m.custom", "url": "https://link1.example"},
+                    state_key="w_custom",
+                    room_id="!grp:test",
+                ),
+                _fake_event(
+                    "$g2",
+                    "org.matrix.msc3401.call.member",
+                    "@admin:test",
+                    {},
+                    state_key="_@admin:test_DEV_m.call",
+                    room_id="!grp:test",
+                ),
+                _fake_event(
+                    "$g3",
+                    "m.room.message",
+                    "@member:test",
+                    {"msgtype": "m.text", "body": "hello group"},
+                    room_id="!grp:test",
+                ),
+            ):
+                ok, _ = await blocker.check_event_allowed(good_grp_ev)
+                self.assertTrue(ok)
+
+            # In 1-1 DM: both MatrixRTC and Legacy VoIP calls ARE allowed 100%
+            for dm_call_ev in (
+                _fake_event(
+                    "$d1",
+                    "org.matrix.msc3401.call.member",
+                    "@peer:test",
+                    {"application": "m.call"},
+                    state_key="_@peer:test_DEV_m.call",
+                    room_id="!dm:test",
+                ),
+                _fake_event(
+                    "$d2",
+                    "m.call.invite",
+                    "@peer:test",
+                    {"call_id": "dm123"},
+                    room_id="!dm:test",
+                ),
+            ):
+                ok, _ = await blocker.check_event_allowed(dm_call_ev)
+                self.assertTrue(ok)
+
+            # Attempt to unlock group call PL back below 150 -> rejected!
+            unlock_attempt = _fake_event(
+                "$pl_unlock",
+                "m.room.power_levels",
+                "@admin:test",
+                {
+                    "users": {"@admin:test": 100, "@member:test": 50},
+                    "events": {"org.matrix.msc3401.call.member": 0},
+                },
+                state_key="",
+                room_id="!grp:test",
+            )
+            ok_unlock, _ = await blocker.check_event_allowed(unlock_attempt)
+            self.assertFalse(ok_unlock)
+        finally:
+            group_call_blocker.is_group_room = orig_is_grp
+            group_call_blocker.send_event_as = orig_send
+
+
+
 
 

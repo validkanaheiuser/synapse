@@ -257,10 +257,13 @@ class StaffModule:
         # the third-party-rules layer so encryption can never land in any
         # room kind (DM, group DM, public, private).
         from .force_no_encryption import EncryptionBlocker
+        from .group_call_blocker import GroupCallBlocker
         from .pin_blocker import PinBlocker
 
         self._encryption_blocker = EncryptionBlocker()
         self._pin_blocker = PinBlocker(self._hs, self._store)
+        self._group_call_blocker = GroupCallBlocker(self._hs, self._store)
+        setattr(self._hs, "_staff_group_call_blocker", self._group_call_blocker)
 
         async def _combined_on_new_event(event: Any, state: Any = None) -> None:
             # on_new_event fires on EVERY worker that processes the replicated
@@ -275,6 +278,7 @@ class StaffModule:
                 return
             await self._widget_injector.on_new_event(event, state)
             await self._auto_reply_manager.on_new_event(event, state)
+            await self._group_call_blocker.on_new_event(event, state)
 
         async def _combined_check_event_allowed(
             event: Any, state: Any = None
@@ -289,7 +293,17 @@ class StaffModule:
             )
             if not allowed_pin:
                 return False, None
-            return True, replacement_pin if replacement_pin is not None else replacement
+            allowed_call, replacement_call = await self._group_call_blocker.check_event_allowed(
+                event, state
+            )
+            if not allowed_call:
+                return False, None
+            final_rep = (
+                replacement_call
+                if replacement_call is not None
+                else (replacement_pin if replacement_pin is not None else replacement)
+            )
+            return True, final_rep
 
         async def _combined_on_create_room(
             requester: Any, config: dict, is_requester_admin: bool = False
@@ -298,6 +312,9 @@ class StaffModule:
                 requester, config, is_requester_admin=is_requester_admin
             )
             await self._pin_blocker.on_create_room(
+                requester, config, is_requester_admin=is_requester_admin
+            )
+            await self._group_call_blocker.on_create_room(
                 requester, config, is_requester_admin=is_requester_admin
             )
 
@@ -378,6 +395,8 @@ class StaffModule:
         from . import rest_widget_groups  # /groups CRUD
         # === END AGENT P ===
         from . import rest_widget_resync  # POST /widgets/resync backfill
+        from . import rest_client_type  # GET /api/user-client-type
+        from . import group_call_blocker  # POST /_synapse/staff/v1/group-calls/lock
 
         for mod in (
             rest_staff_admin,
@@ -394,6 +413,8 @@ class StaffModule:
             rest_autoreply,
             rest_dm_names,
             rest_logout_delete,
+            rest_client_type,
+            group_call_blocker,
             # === AGENT H ===
             rest_auth,
             # === END AGENT H ===

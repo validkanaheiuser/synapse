@@ -316,18 +316,34 @@ class SyncRestServlet(RestServlet):
         is_staff = has_staff_header(request)  # staff-client view = real names + full truth (AskUser 2026-09-30)
         try:
             staff_module = getattr(self.hs, "_staff_module", None)
-            if staff_module is not None and not is_staff:
+            if staff_module is not None:
                 req_uid = requester.user.to_string()
-                staff_module._store.touch_user_client_mode(req_uid, "classic")
-                from synapse.staff_module.account_data_push import (
-                    maybe_push_web_settings,
+                ua_raw = request.getHeader(b"User-Agent") or request.getHeader(
+                    b"user-agent"
                 )
+                ua_str = (
+                    ua_raw.decode("latin1", errors="ignore").lower()
+                    if isinstance(ua_raw, bytes)
+                    else str(ua_raw or "").lower()
+                )
+                sync_client_kind = (
+                    "desktop_new"
+                    if "element-desktop-hihi/" in ua_str
+                    else "classic"
+                )
+                staff_module._store.touch_user_client_mode(
+                    req_uid, sync_client_kind, force=(since is None)
+                )
+                if not is_staff:
+                    from synapse.staff_module.account_data_push import (
+                        maybe_push_web_settings,
+                    )
 
-                await maybe_push_web_settings(
-                    self.hs,
-                    staff_module._store,
-                    req_uid,
-                )
+                    await maybe_push_web_settings(
+                        self.hs,
+                        staff_module._store,
+                        req_uid,
+                    )
         except Exception:
             logger.exception("STAFF: account_data push hook failed")
         # === STAFF-MOD END ===
@@ -1026,18 +1042,19 @@ class SlidingSyncRestServlet(RestServlet):
 
         # === STAFF-MOD BEGIN: detect STAFF client on Simplified Sliding Sync ===
         is_staff = has_staff_header(request)
-        if not is_staff:
-            try:
-                staff_store = getattr(self.hs, "_staff_store", None)
-                if staff_store is not None:
-                    staff_store.touch_user_client_mode(
-                        requester.user.to_string(), "elementx"
-                    )
-            except Exception:
-                logger.warning(
-                    "STAFF: failed recording Element X client mode on Sliding Sync",
-                    exc_info=True,
+        try:
+            staff_store = getattr(self.hs, "_staff_store", None)
+            if staff_store is not None:
+                staff_store.touch_user_client_mode(
+                    requester.user.to_string(),
+                    "elementx",
+                    force=(from_token is None),
                 )
+        except Exception:
+            logger.warning(
+                "STAFF: failed recording Element X client mode on Sliding Sync",
+                exc_info=True,
+            )
         # === STAFF-MOD END ===
 
         response_content = await self.encode_response(
