@@ -441,6 +441,7 @@ class WidgetInjector:
 
         old_event_id = tracked["event_id"]
         sender = tracked.get("staff_user") or staff_user
+        await self.enforce_dm_pin_power_levels(room_id, staff_user)
         try:
             await self._remove_event_from_pins(room_id, sender, old_event_id)
         except Exception:
@@ -518,16 +519,22 @@ class WidgetInjector:
                 await self.sync_pinned_links_for_dm(
                     room_id, staff_user, desired_widgets=widgets
                 )
+            else:
+                dm_pin_fn = getattr(self._store, "dm_pinned_link_get", None)
+                if callable(dm_pin_fn) and await dm_pin_fn(room_id) is not None:
+                    await self.enforce_dm_pin_power_levels(room_id, staff_user)
         finally:
             self._injecting_rooms.discard(room_id)
 
     async def enforce_dm_pin_power_levels(
         self, room_id: str, staff_user: str
     ) -> bool:
-        """Ensure staff has PL 100, non-staff DM peer has PL 0, and
-        `m.room.pinned_events` requires PL >= 50 so Element X hides Pin/Unpin
-        actions for the customer.  Returns True if a new `m.room.power_levels`
-        state event was sent.
+        """Ensure staff has PL 100, non-staff DM peer has PL 0,
+        `m.room.pinned_events` requires PL >= 50 (so Element X hides Pin/Unpin
+        actions for the customer), and MatrixRTC call member state events
+        require PL <= 0 so PL 0 customers retain voice/video call permissions
+        on both Element X and Element Classic.  Returns True if a new
+        `m.room.power_levels` state event was sent.
         """
         state = self._hs.get_storage_controllers().state
         main = self._hs.get_datastores().main
@@ -607,6 +614,13 @@ class WidgetInjector:
         new_events = dict(old_events)
         current_pin_pl = int(new_events.get(PINNED_EVENTS_TYPE, 50))
         new_events[PINNED_EVENTS_TYPE] = max(current_pin_pl, 50)
+        # Ensure PL=0 DM customers retain permission to place and answer MatrixRTC / Element Call sessions
+        for rtc_member_type in (
+            "org.matrix.msc3401.call.member",
+            "org.matrix.msc4143.rtc.member",
+            "m.call.member",
+        ):
+            new_events[rtc_member_type] = min(int(new_events.get(rtc_member_type, 0)), 0)
 
         new_content = dict(old_content)
         new_content["users"] = new_users

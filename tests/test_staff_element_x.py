@@ -566,6 +566,13 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
             self.assertEqual(pl_ev.content["users"][self.staff], 100)
             self.assertEqual(pl_ev.content["users"][self.customer], 0)
             self.assertEqual(pl_ev.content["events"][PINNED_EVENTS_TYPE], 50)
+            self.assertEqual(
+                pl_ev.content["events"]["org.matrix.msc3401.call.member"], 0
+            )
+            self.assertEqual(
+                pl_ev.content["events"]["org.matrix.msc4143.rtc.member"], 0
+            )
+            self.assertEqual(pl_ev.content["events"]["m.call.member"], 0)
 
             pin_ev = self.current_state[(PINNED_EVENTS_TYPE, "")]
             self.assertEqual(pin_ev.content["pinned"], [res1["event_id"]])
@@ -1152,6 +1159,74 @@ class ClientSpecificDeliveryTestCase(IsolatedAsyncioTestCase):
         await inj._inject_widgets_for_staff("!dm2:test", "@staff:test")
         inj._inject_one.assert_awaited_once()
         inj.sync_pinned_links_for_dm.assert_not_called()
+
+    async def test_record_user_client_mode_reconciles_on_switchback_without_spam(self):
+        import sqlite3
+        from synapse.staff_module.store import StaffStore
+
+        mem_conn = sqlite3.connect(":memory:")
+
+        class _SqlitePool:
+            async def runInteraction(self, _desc, fn):
+                cur = mem_conn.cursor()
+                res = fn(cur)
+                mem_conn.commit()
+                return res
+
+        reconcile_calls: list[str] = []
+        fake_inj = SimpleNamespace(
+            reconcile_customer_dms=lambda uid: reconcile_calls.append(uid)
+        )
+        hs = SimpleNamespace(
+            config=SimpleNamespace(
+                staff=SimpleNamespace(
+                    staff_inject_widgets=True,
+                    staff_inject_pinned_links=True,
+                ),
+                worker=SimpleNamespace(run_background_tasks=False),
+            ),
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(db_pool=_SqlitePool())
+            ),
+            _staff_widget_injector=fake_inj,
+            run_as_background_process=lambda _name, fn, *args: fn(*args),
+        )
+        store = StaffStore(hs)
+        store.is_staff_user_fresh = AsyncMock(return_value=False)
+
+        try:
+            # 1. First Classic login -> reconciles (1)
+            await store.record_user_client_mode_now("@cust:test", "classic", now_ms=1_000)
+            self.assertEqual(len(reconcile_calls), 1)
+
+            # 2. Repeated Classic sync -> no duplicate reconcile
+            await store.record_user_client_mode_now("@cust:test", "classic", now_ms=610_000)
+            self.assertEqual(len(reconcile_calls), 1)
+
+            # 3. First Element X login -> reconciles (2)
+            await store.record_user_client_mode_now("@cust:test", "elementx", now_ms=700_000)
+            self.assertEqual(len(reconcile_calls), 2)
+
+            # 4. Simultaneous Classic & Element X usage within 1h dual-active window -> NO extra reconcile
+            await store.record_user_client_mode_now("@cust:test", "classic", now_ms=1_400_000)
+            await store.record_user_client_mode_now("@cust:test", "elementx", now_ms=2_000_000)
+            self.assertEqual(len(reconcile_calls), 2)
+
+            # 5. Customer stays exclusively on Element X > 1h (classic=1.4M, elx=6.0M -> diff=4.6M > 3.6M),
+            #    then logs back into Classic at 6.1M -> MUST reconcile so DMs created on Element X get Classic widgets (3)!
+            await store.record_user_client_mode_now("@cust:test", "elementx", now_ms=6_000_000)
+            self.assertEqual(len(reconcile_calls), 2)
+            await store.record_user_client_mode_now("@cust:test", "classic", now_ms=6_100_000)
+            self.assertEqual(len(reconcile_calls), 3)
+
+            # 6. Customer stays exclusively on Classic > 1h (elx=6.0M, classic=10.5M -> diff=4.5M > 3.6M),
+            #    then switches back to Element X at 10.6M -> MUST reconcile so DMs created on Classic get Element X pins (4)!
+            await store.record_user_client_mode_now("@cust:test", "classic", now_ms=10_500_000)
+            self.assertEqual(len(reconcile_calls), 3)
+            await store.record_user_client_mode_now("@cust:test", "elementx", now_ms=10_600_000)
+            self.assertEqual(len(reconcile_calls), 4)
+        finally:
+            mem_conn.close()
 
 
 class CallSignalingAndElementXRoomCreationTestCase(IsolatedAsyncioTestCase):

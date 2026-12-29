@@ -2107,9 +2107,12 @@ class StaffStore:
         user_id: str,
         client_kind: str,
         now_ms: Optional[int] = None,
+        dual_active_window_ms: int = 3_600_000,
     ) -> None:
         """Persist `classic_last_ts` or `elementx_last_ts` for `user_id` and
-        trigger one-time DM reconciliation on first observation of that client."""
+        trigger DM reconciliation on first observation of that client OR when
+        switching back to that client after it was idle beyond
+        `dual_active_window_ms` while the other client was active."""
         if not user_id or client_kind not in ("classic", "elementx"):
             return
         ts = int(now_ms if now_ms is not None else _now_ms())
@@ -2169,11 +2172,29 @@ class StaffStore:
             )
             return
 
-        first_for_kind = (
-            (client_kind == "elementx" and prev_elx == 0)
-            or (client_kind == "classic" and prev_classic == 0)
+        need_reconcile = (
+            (
+                client_kind == "elementx"
+                and (
+                    prev_elx == 0
+                    or (
+                        prev_classic > 0
+                        and (prev_classic - prev_elx) > dual_active_window_ms
+                    )
+                )
+            )
+            or (
+                client_kind == "classic"
+                and (
+                    prev_classic == 0
+                    or (
+                        prev_elx > 0
+                        and (prev_elx - prev_classic) > dual_active_window_ms
+                    )
+                )
+            )
         )
-        if first_for_kind and not await self.is_staff_user_fresh(user_id):
+        if need_reconcile and not await self.is_staff_user_fresh(user_id):
             inj = getattr(self._hs, "_staff_widget_injector", None)
             if inj is not None and hasattr(inj, "reconcile_customer_dms"):
                 try:

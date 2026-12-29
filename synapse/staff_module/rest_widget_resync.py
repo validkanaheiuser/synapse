@@ -381,6 +381,8 @@ async def _run_resync(hs: "HomeServer", store: "StaffStore", job: Dict[str, Any]
                             status=p_status,
                             event_id=pin_outcome.get("event_id"),
                         )
+                elif await store.dm_pinned_link_get(room_id) is not None:
+                    await inj.enforce_dm_pin_power_levels(room_id, staff_user)
 
                 rooms_since_sleep += 1
                 if rooms_since_sleep >= ROOM_BATCH:
