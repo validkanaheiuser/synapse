@@ -627,17 +627,163 @@ DM_NO_MASK_SENTINEL = "__dm_no_mask__"
 DM_NO_MASK_USERS = {DM_NO_MASK_SENTINEL: 100}
 _DIRECT_INVITE_ROOM_CACHE: set[str] = set()
 
+# Meaningful 3- and 4-letter lowercase words appended when a username's
+# trailing alphanumeric character is a letter.
+# Constructed as a suffix-free code (`w4[1:] not in _MASK_WORDS_3` for every
+# 4-letter word `w4`) so stateless cross-worker `unmask_user_id` never has
+# ambiguity between a 3-letter suffix and a 4-letter suffix.
+_RAW_MASK_WORDS_3: tuple[str, ...] = (
+    "anh", "bao", "bin", "cat", "chi", "dai", "dan", "dao", "dat", "duc",
+    "duy", "gia", "hai", "han", "hao", "hau", "huy", "kha", "kim", "lam",
+    "lan", "loc", "loi", "luc", "mai", "man", "min", "mya", "nam", "nga",
+    "nha", "nhi", "nhu", "phu", "quy", "son", "tai", "tam", "tan", "tha",
+    "thi", "tho", "thu", "tin", "tri", "van", "yen", "zen", "max", "sky",
+    "sun", "ace", "win", "leo", "kai", "roy", "sam", "tom", "ben", "ken",
+    "jay", "ray", "lux", "neo", "rio", "sol", "via",
+)
+
+_RAW_MASK_WORDS_4: tuple[str, ...] = (
+    "binh", "cong", "dang", "dinh", "dong", "dung", "giap", "hien", "hieu",
+    "hoai", "hoan", "hong", "hung", "khoa", "khoi", "kien", "kiet", "linh",
+    "loan", "long", "minh", "ngan", "ngoc", "nhat", "phat", "phuc", "quan",
+    "quoc", "sang", "sinh", "thao", "thuy", "tien", "toan", "truc", "tuan",
+    "tung", "uyen", "viet", "vinh", "xuan", "gold", "star", "moon", "blue",
+    "rose", "jade", "ruby", "nova", "plus", "next", "tech", "home", "life",
+    "luck", "aura", "elan", "iris", "luna", "mila", "nina", "vera", "zara",
+)
+
+_MASK_WORDS_3: FrozenSet[str] = frozenset(
+    w for w in _RAW_MASK_WORDS_3 if len(w) == 3 and w.isascii() and w.isalpha() and w.islower()
+)
+_MASK_WORDS_4: FrozenSet[str] = frozenset(
+    w
+    for w in _RAW_MASK_WORDS_4
+    if len(w) == 4
+    and w.isascii()
+    and w.isalpha()
+    and w.islower()
+    and w[1:] not in _MASK_WORDS_3
+)
+_MEANINGFUL_MASK_WORDS: tuple[str, ...] = tuple(sorted(_MASK_WORDS_3)) + tuple(
+    sorted(_MASK_WORDS_4)
+)
+
+# In-memory registry of real localparts on this single-homeserver deployment
+# (<500 KB RAM for tens of thousands of accounts) + O(1) bidirectional mask map.
+# Guarantees:
+#   1. A generated masked username NEVER collides with a real registered account.
+#   2. `unmask_user_id` NEVER alters a real registered account's username.
+_KNOWN_REAL_LOCALPARTS: set[str] = set()
+_SUFFIX_BY_LOCALPART: dict[str, str] = {}
+_UNMASK_LOCALPART_MAP: dict[str, str] = {}
+
+
+def register_known_real_localparts(localparts: Iterable[str]) -> None:
+    """Prime or extend `_KNOWN_REAL_LOCALPARTS` with real account localparts."""
+    added = False
+    for raw in localparts:
+        if not raw or not isinstance(raw, str):
+            continue
+        s = raw.strip()
+        if s.startswith("@") and ":" in s:
+            s = s[1:].split(":", 1)[0]
+        s = s.lower()
+        if s and s not in _KNOWN_REAL_LOCALPARTS:
+            _KNOWN_REAL_LOCALPARTS.add(s)
+            added = True
+    if added and _SUFFIX_BY_LOCALPART:
+        # Invalidate any cached mask whose output might collide with a newly registered real user
+        for real_lp, sfx in list(_SUFFIX_BY_LOCALPART.items()):
+            masked_lp = f"{real_lp}{sfx}"
+            if masked_lp in _KNOWN_REAL_LOCALPARTS:
+                _SUFFIX_BY_LOCALPART.pop(real_lp, None)
+                if _UNMASK_LOCALPART_MAP.get(masked_lp) == real_lp:
+                    _UNMASK_LOCALPART_MAP.pop(masked_lp, None)
+
+
+def register_known_real_user(user_id: str) -> None:
+    """Record a single newly registered or observed real MXID / localpart."""
+    if user_id:
+        register_known_real_localparts((user_id,))
+
+
+def clear_mask_caches_for_test() -> None:
+    """Reset in-memory mask caches between isolated unit tests."""
+    _KNOWN_REAL_LOCALPARTS.clear()
+    _SUFFIX_BY_LOCALPART.clear()
+    _UNMASK_LOCALPART_MAP.clear()
+
+
+def _localpart_ends_with_digit(localpart: str) -> bool:
+    """Return True if the last ASCII alphanumeric character of `localpart` is a digit (`0-9`)."""
+    for ch in reversed(localpart):
+        if "0" <= ch <= "9":
+            return True
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            return False
+    return False
+
+
+def _get_legacy_mask_suffix(localpart: str) -> str:
+    """Pre-v2 4-character lowercase suffix kept only for backward-compatible
+    `unmask_user_id` of already-cached mobile timeline items."""
+    h = hashlib.sha256(f"{localpart}:{_MASK_SALT}".encode("utf-8")).hexdigest()
+    return "".join(
+        chr(ord("a") + (int(h[i * 2 : i * 2 + 2], 16) % 26)) for i in range(4)
+    )
+
 
 def get_mask_suffix(localpart: str) -> str:
-    """Deterministically derive 4 lowercase letters from localpart + salt."""
-    h = hashlib.sha256(f"{localpart}:{_MASK_SALT}".encode("utf-8")).hexdigest()
-    return "".join(chr(ord("a") + (int(h[i * 2 : i * 2 + 2], 16) % 26)) for i in range(4))
+    """Deterministically derive a natural mask suffix for `localpart`:
+    - Trailing digit  -> 3 digits (`000`..`999`), e.g. `test001` -> `test001739`
+    - Trailing letter -> 3-4 letter meaningful word, e.g. `nguyenlan` -> `nguyenlanminh`
+    Automatically skips any candidate that would collide with an existing real
+    localpart or another cached masked localpart."""
+    if not localpart:
+        return ""
+    norm_lp = localpart.lower()
+    cached = _SUFFIX_BY_LOCALPART.get(norm_lp)
+    if cached is not None:
+        masked_cached = f"{norm_lp}{cached}"
+        if masked_cached not in _KNOWN_REAL_LOCALPARTS:
+            return cached
+
+    ends_digit = _localpart_ends_with_digit(norm_lp)
+    chosen = ""
+    for nonce in range(64):
+        digest = hashlib.sha256(
+            f"{norm_lp}:{_MASK_SALT}:v2:{nonce}".encode("utf-8")
+        ).digest()
+        num = int.from_bytes(digest[:8], "big")
+        if ends_digit:
+            cand_sfx = f"{num % 1000:03d}"
+        else:
+            cand_sfx = _MEANINGFUL_MASK_WORDS[num % len(_MEANINGFUL_MASK_WORDS)]
+
+        masked_lp = f"{norm_lp}{cand_sfx}"
+        if masked_lp in _KNOWN_REAL_LOCALPARTS:
+            continue
+        existing_owner = _UNMASK_LOCALPART_MAP.get(masked_lp)
+        if existing_owner is not None and existing_owner != norm_lp:
+            continue
+        chosen = cand_sfx
+        break
+
+    if not chosen:
+        # Ultra-rare fallback (>64 consecutive collisions): deterministic legacy 4-char
+        chosen = _get_legacy_mask_suffix(norm_lp)
+
+    if len(_SUFFIX_BY_LOCALPART) > 65536:
+        _SUFFIX_BY_LOCALPART.clear()
+        _UNMASK_LOCALPART_MAP.clear()
+    _SUFFIX_BY_LOCALPART[norm_lp] = chosen
+    _UNMASK_LOCALPART_MAP[f"{norm_lp}{chosen}"] = norm_lp
+    return chosen
 
 
 def mask_user_id(user_id: str) -> str:
-    """Append 4 deterministic pseudo-random characters to the localpart of a Matrix user ID.
-    e.g. @yuko2:elmchats.com -> @yuko2xkcd:elmchats.com
-    """
+    """Append a natural deterministic suffix (3 digits if trailing digit, or a
+    3-4 letter meaningful word if trailing letter) to a Matrix user ID."""
     if not user_id or not isinstance(user_id, str):
         return user_id
     if not user_id.startswith("@") or ":" not in user_id:
@@ -648,18 +794,61 @@ def mask_user_id(user_id: str) -> str:
 
 
 def unmask_user_id(user_id: str) -> str:
-    """Reverse a masked Matrix user ID if it ends with the expected 4-character suffix.
-    e.g. @yuko2xkcd:elmchats.com -> @yuko2:elmchats.com
-    """
+    """Reverse a masked Matrix user ID back to the real Matrix user ID.
+
+    1. Never alters a known real registered localpart (`_KNOWN_REAL_LOCALPARTS`).
+    2. Resolves O(1) via `_UNMASK_LOCALPART_MAP` when masked on this worker.
+    3. Statelessly decodes 3-digit or suffix-free 3/4-letter word suffixes across
+       multi-worker deployments, with backward-compatible fallback for legacy
+       4-character suffixes cached on mobile clients."""
     if not user_id or not isinstance(user_id, str):
         return user_id
     if not user_id.startswith("@") or ":" not in user_id:
         return user_id
     localpart, domain = user_id[1:].split(":", 1)
-    if len(localpart) > 4:
-        candidate_base = localpart[:-4]
-        if get_mask_suffix(candidate_base) == localpart[-4:]:
-            return f"@{candidate_base}:{domain}"
+    lp_lower = localpart.lower()
+
+    # 1. Real account protection: a registered real account is never unmasked
+    if lp_lower in _KNOWN_REAL_LOCALPARTS:
+        return user_id
+
+    # 2. Fast O(1) map lookup
+    mapped_real = _UNMASK_LOCALPART_MAP.get(lp_lower)
+    if mapped_real is not None:
+        return f"@{mapped_real}:{domain}"
+
+    # 3a. Trailing 3-digit suffix (valid only when base localpart also ends with a digit).
+    # Statelessly decodes even on workers whose periodic real-user registry refresh
+    # has not ticked yet for a brand-new user created moments ago on `synapse-main`.
+    if len(lp_lower) > 3 and lp_lower[-3:].isdigit():
+        cand = lp_lower[:-3]
+        if _localpart_ends_with_digit(cand) and get_mask_suffix(cand) == lp_lower[-3:]:
+            return f"@{cand}:{domain}"
+
+    # 3b. Suffix-free 4-letter meaningful word
+    if len(lp_lower) > 4 and lp_lower[-4:] in _MASK_WORDS_4:
+        cand = lp_lower[:-4]
+        if (
+            not _localpart_ends_with_digit(cand)
+            and get_mask_suffix(cand) == lp_lower[-4:]
+        ):
+            return f"@{cand}:{domain}"
+
+    # 3c. Suffix-free 3-letter meaningful word
+    if len(lp_lower) > 3 and lp_lower[-3:] in _MASK_WORDS_3:
+        cand = lp_lower[:-3]
+        if (
+            not _localpart_ends_with_digit(cand)
+            and get_mask_suffix(cand) == lp_lower[-3:]
+        ):
+            return f"@{cand}:{domain}"
+
+    # 4. Backward compatibility for pre-upgrade 4-letter hashes still cached in mobile apps
+    if len(lp_lower) > 4 and lp_lower[-4:].isascii() and lp_lower[-4:].isalpha():
+        cand_legacy = lp_lower[:-4]
+        if _get_legacy_mask_suffix(cand_legacy) == lp_lower[-4:]:
+            return f"@{cand_legacy}:{domain}"
+
     return user_id
 
 

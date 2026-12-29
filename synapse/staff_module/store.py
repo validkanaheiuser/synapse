@@ -200,6 +200,28 @@ class StaffStore:
         except Exception:
             logger.exception("STAFF: error ensuring staff_user_client_modes table exists")
 
+        def _ensure_user_profiles_table(txn):
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS staff_user_profiles ("
+                "    user_id TEXT PRIMARY KEY,"
+                "    full_name TEXT NOT NULL,"
+                "    phone_number TEXT NOT NULL,"
+                "    created_ts BIGINT NOT NULL,"
+                "    updated_ts BIGINT NOT NULL"
+                ")"
+            )
+            txn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS staff_user_profiles_phone_uniq "
+                "ON staff_user_profiles (phone_number)"
+            )
+
+        try:
+            await self._db_pool.runInteraction(
+                "staff_ensure_user_profiles_table", _ensure_user_profiles_table
+            )
+        except Exception:
+            logger.exception("STAFF: error ensuring staff_user_profiles table exists")
+
         def _ensure_widget_instances_table(txn):
             txn.execute(
                 "CREATE TABLE IF NOT EXISTS staff_widget_room_instances ("
@@ -2917,4 +2939,255 @@ class StaffStore:
                 exc_info=True,
             )
             return False
+
+    # ---------------------------------------- user registration profiles & mask priming
+    _last_real_user_creation_ts: int = 0
+
+    async def list_all_localparts(self) -> List[str]:
+        """Return all registered Matrix user MXIDs/localparts from `users` so
+        `staff_filter` can protect real accounts from mask collisions."""
+        def _txn(txn):
+            txn.execute("SELECT name, COALESCE(creation_ts, 0) FROM users")
+            rows = txn.fetchall()
+            names: List[str] = []
+            max_ts = self._last_real_user_creation_ts
+            for r in rows:
+                if r and r[0]:
+                    names.append(str(r[0]))
+                    ts_val = int(r[1] or 0)
+                    if ts_val > max_ts:
+                        max_ts = ts_val
+            self._last_real_user_creation_ts = max_ts
+            return names
+
+        try:
+            return await self._db_pool.runInteraction(
+                "staff_list_all_localparts", _txn
+            )
+        except Exception:
+            logger.warning(
+                "STAFF: failed listing users for mask collision registry",
+                exc_info=True,
+            )
+            return []
+
+    async def sync_real_localparts_cache(self) -> int:
+        """Incrementally load newly created Matrix users into
+        `staff_filter._KNOWN_REAL_LOCALPARTS` across all worker processes using
+        the indexed `users.creation_ts` column."""
+        from synapse.staff_filter import register_known_real_localparts
+
+        if self._last_real_user_creation_ts <= 0:
+            all_users = await self.list_all_localparts()
+            register_known_real_localparts(all_users)
+            return len(all_users)
+
+        since_ts = max(0, self._last_real_user_creation_ts - 120)
+
+        def _txn(txn) -> List[str]:
+            txn.execute(
+                "SELECT name, COALESCE(creation_ts, 0) FROM users WHERE creation_ts >= ?",
+                (since_ts,),
+            )
+            rows = txn.fetchall()
+            names: List[str] = []
+            max_ts = self._last_real_user_creation_ts
+            for r in rows:
+                if r and r[0]:
+                    names.append(str(r[0]))
+                    ts_val = int(r[1] or 0)
+                    if ts_val > max_ts:
+                        max_ts = ts_val
+            self._last_real_user_creation_ts = max_ts
+            return names
+
+        try:
+            recent = await self._db_pool.runInteraction(
+                "staff_sync_recent_localparts", _txn
+            )
+            if recent:
+                register_known_real_localparts(recent)
+            return len(recent)
+        except Exception:
+            logger.debug(
+                "STAFF: non-fatal error syncing recent localparts",
+                exc_info=True,
+            )
+            return 0
+
+    def _ensure_user_profiles_table_fallback_txn(self, txn: Any) -> None:
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS staff_user_profiles ("
+            "    user_id TEXT PRIMARY KEY,"
+            "    full_name TEXT NOT NULL,"
+            "    phone_number TEXT NOT NULL,"
+            "    created_ts BIGINT NOT NULL,"
+            "    updated_ts BIGINT NOT NULL"
+            ")"
+        )
+        txn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS staff_user_profiles_phone_uniq "
+            "ON staff_user_profiles (phone_number)"
+        )
+
+    @staticmethod
+    def _is_missing_profiles_table_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return "no such table" in msg or (
+            "does not exist" in msg and "staff_user_profiles" in msg
+        )
+
+    async def is_phone_number_taken(
+        self, phone_number: str, exclude_user_id: Optional[str] = None
+    ) -> bool:
+        """Return True if `phone_number` is already registered to an active
+        Matrix user.  If the previous holder was deactivated or deleted from
+        `users`, automatically releases the stale profile row."""
+        if not phone_number:
+            return False
+
+        def _query(txn) -> bool:
+            txn.execute(
+                "SELECT sup.user_id, u.deactivated "
+                "FROM staff_user_profiles AS sup "
+                "LEFT JOIN users AS u ON u.name = sup.user_id "
+                "WHERE sup.phone_number = ? LIMIT 1",
+                (phone_number,),
+            )
+            row = txn.fetchone()
+            if not row or not row[0]:
+                return False
+            owner_uid = str(row[0])
+            if exclude_user_id and owner_uid == exclude_user_id:
+                return False
+
+            owner_active = row[1] is not None and int(row[1] or 0) == 0
+            if not owner_active:
+                txn.execute(
+                    "DELETE FROM staff_user_profiles WHERE user_id = ?",
+                    (owner_uid,),
+                )
+                return False
+            return True
+
+        try:
+            return bool(
+                await self._db_pool.runInteraction(
+                    "staff_is_phone_number_taken", _query
+                )
+            )
+        except Exception as exc:
+            if self._is_missing_profiles_table_error(exc):
+                await self._db_pool.runInteraction(
+                    "staff_ensure_user_profiles_fallback",
+                    self._ensure_user_profiles_table_fallback_txn,
+                )
+                return False
+            raise
+
+    async def user_profile_register_atomic(
+        self, user_id: str, full_name: str, phone_number: str
+    ) -> bool:
+        """Persist `(user_id, full_name, phone_number)` in `staff_user_profiles`.
+        Returns `True` on success, or `False` if `phone_number` was concurrently
+        claimed by another active account.  Handles exceptions outside
+        `runInteraction` so PostgreSQL connections roll back cleanly without
+        `InFailedSqlTransaction`."""
+        now = _now_ms()
+
+        def _insert(txn) -> bool:
+            txn.execute(
+                "SELECT sup.user_id, u.deactivated "
+                "FROM staff_user_profiles AS sup "
+                "LEFT JOIN users AS u ON u.name = sup.user_id "
+                "WHERE sup.phone_number = ? LIMIT 1",
+                (phone_number,),
+            )
+            existing = txn.fetchone()
+            if existing and existing[0] and str(existing[0]) != user_id:
+                old_uid = str(existing[0])
+                still_active = existing[1] is not None and int(existing[1] or 0) == 0
+                if still_active:
+                    return False
+                txn.execute(
+                    "DELETE FROM staff_user_profiles WHERE user_id = ?",
+                    (old_uid,),
+                )
+
+            txn.execute(
+                "INSERT INTO staff_user_profiles "
+                "(user_id, full_name, phone_number, created_ts, updated_ts) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (user_id) DO UPDATE SET "
+                "full_name = EXCLUDED.full_name, "
+                "phone_number = EXCLUDED.phone_number, "
+                "updated_ts = EXCLUDED.updated_ts",
+                (user_id, full_name, phone_number, now, now),
+            )
+            return True
+
+        try:
+            return bool(
+                await self._db_pool.runInteraction(
+                    "staff_user_profile_register_atomic", _insert
+                )
+            )
+        except Exception as exc:
+            if self._is_missing_profiles_table_error(exc):
+                await self._db_pool.runInteraction(
+                    "staff_ensure_user_profiles_fallback",
+                    self._ensure_user_profiles_table_fallback_txn,
+                )
+                try:
+                    return bool(
+                        await self._db_pool.runInteraction(
+                            "staff_user_profile_register_atomic_retry", _insert
+                        )
+                    )
+                except Exception as retry_exc:
+                    rmsg = str(retry_exc).lower()
+                    if "unique" in rmsg or "duplicate" in rmsg:
+                        return False
+                    raise
+            msg = str(exc).lower()
+            if "unique" in msg or "duplicate" in msg:
+                return False
+            raise
+
+    async def user_profile_get(
+        self, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        if not user_id:
+            return None
+        try:
+            row = await self._db_pool.simple_select_one(
+                table="staff_user_profiles",
+                keyvalues={"user_id": user_id},
+                retcols=("user_id", "full_name", "phone_number", "created_ts", "updated_ts"),
+                allow_none=True,
+                desc="staff_user_profile_get",
+            )
+            if not row:
+                return None
+            return {
+                "user_id": row[0],
+                "full_name": row[1],
+                "phone_number": row[2],
+                "created_ts": int(row[3] or 0),
+                "updated_ts": int(row[4] or 0),
+            }
+        except Exception:
+            return None
+
+    async def user_profile_delete(self, user_id: str) -> int:
+        if not user_id:
+            return 0
+        try:
+            return await self._db_pool.simple_delete(
+                table="staff_user_profiles",
+                keyvalues={"user_id": user_id},
+                desc="staff_user_profile_delete",
+            )
+        except Exception:
+            return 0
 

@@ -117,13 +117,14 @@ class StaffAdminUsersListServlet(StaffRestServlet):
             clauses.append("u.creation_ts <= ?")
             args.append(to_ts_s)
         if search:
-            # Case-insensitive substring on localpart OR displayname.
+            # Case-insensitive substring on localpart, displayname, full_name, or phone_number.
             # `u.name` is full MXID; lowercase both sides.
             term = "%" + search.lower() + "%"
             clauses.append(
-                "(LOWER(u.name) LIKE ? OR LOWER(p.displayname) LIKE ?)"
+                "(LOWER(u.name) LIKE ? OR LOWER(p.displayname) LIKE ? "
+                "OR LOWER(sup.full_name) LIKE ? OR sup.phone_number LIKE ?)"
             )
-            args.extend([term, term])
+            args.extend([term, term, term, term])
 
         where_clause = ""
         if clauses:
@@ -136,6 +137,7 @@ class StaffAdminUsersListServlet(StaffRestServlet):
         sql_base = (
             "FROM users AS u "
             "LEFT JOIN profiles AS p ON u.name = p.full_user_id "
+            "LEFT JOIN staff_user_profiles AS sup ON u.name = sup.user_id "
             "LEFT JOIN ("
             "  SELECT user_id, MAX(last_seen) AS last_seen_ts "
             "  FROM devices GROUP BY user_id"
@@ -151,7 +153,7 @@ class StaffAdminUsersListServlet(StaffRestServlet):
         sql_list = (
             "SELECT u.name, p.displayname, u.creation_ts, u.deactivated, "
             "u.admin, COALESCE(lsd.last_seen_ts, lsi.last_seen_ts) "
-            "AS last_seen_ts "
+            "AS last_seen_ts, sup.full_name, sup.phone_number "
             + sql_base
             + f" ORDER BY {sql_order_col} {sql_order}, u.name ASC "
               "LIMIT ? OFFSET ?"
@@ -171,6 +173,8 @@ class StaffAdminUsersListServlet(StaffRestServlet):
                 rows.append({
                     "user_id": r[0],
                     "display_name": r[1],
+                    "full_name": r[6],
+                    "phone_number": r[7],
                     "creation_ts": (
                         int(creation_ts_s) * 1000
                         if creation_ts_s is not None else None
@@ -278,6 +282,9 @@ class StaffAdminBulkDeleteServlet(StaffRestServlet):
                         requester=requester,
                         by_admin=True,
                     )
+                    del_prof_fn = getattr(self.store, "user_profile_delete", None)
+                    if callable(del_prof_fn):
+                        await del_prof_fn(mxid)
                     results_by_user[mxid] = {
                         "user_id": mxid,
                         "status": "deleted",

@@ -746,6 +746,8 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         self.assertNotIn("Tạo tài khoản", login_html)
         self.assertNotIn("switchMode", login_html)
         self.assertNotIn('name="password_confirm"', login_html)
+        self.assertNotIn('name="full_name"', login_html)
+        self.assertNotIn('name="phone"', login_html)
         self.assertIn("btn-spinner", login_html)
         self.assertIn("top-loader", login_html)
 
@@ -766,6 +768,8 @@ class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
         self.assertNotIn("tab-login", reg_html)
         self.assertNotIn(">Đăng nhập<", reg_html)
         self.assertIn("password_confirm", reg_html)
+        self.assertIn('name="full_name"', reg_html)
+        self.assertIn('name="phone"', reg_html)
         self.assertIn("Mật khẩu nhập lại không khớp.", reg_html)
         self.assertIn("captcha-loader", reg_html)
 
@@ -1832,9 +1836,13 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
         class _SqlitePool:
             async def runInteraction(self, _desc, fn):
                 c = mem_conn.cursor()
-                res = fn(c)
-                mem_conn.commit()
-                return res
+                try:
+                    res = fn(c)
+                    mem_conn.commit()
+                    return res
+                except Exception:
+                    mem_conn.rollback()
+                    raise
 
         bg_tasks = []
         room_members = {
@@ -2411,6 +2419,260 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
         finally:
             group_call_blocker.is_group_room = orig_is_grp
             group_call_blocker.send_event_as = orig_send
+
+
+class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        from synapse.staff_filter import clear_mask_caches_for_test
+
+        clear_mask_caches_for_test()
+
+    def test_natural_digit_and_word_masking_collision_safety_and_keep_fullname(
+        self,
+    ) -> None:
+        import unicodedata
+        from synapse.staff_filter import (
+            _MEANINGFUL_MASK_WORDS,
+            _UNMASK_LOCALPART_MAP,
+            _get_legacy_mask_suffix,
+            clear_mask_caches_for_test,
+            get_mask_suffix,
+            mask_event_dict_for_non_staff,
+            mask_user_id,
+            register_known_real_localparts,
+            unmask_user_id,
+        )
+
+        clear_mask_caches_for_test()
+
+        # 1. Trailing digits -> appends 3 digits and statelessly unmasks across workers
+        for num_u in (
+            "@test001:xchat247.com",
+            "@hoang1996:xchat247.com",
+            "@0912345678:xchat247.com",
+            "@user_8_:xchat247.com",
+        ):
+            lp = num_u[1:].split(":", 1)[0]
+            sfx = get_mask_suffix(lp)
+            self.assertEqual(len(sfx), 3, f"{lp} -> {sfx}")
+            self.assertTrue(sfx.isdigit(), f"{lp} -> {sfx}")
+            masked = mask_user_id(num_u)
+            _UNMASK_LOCALPART_MAP.clear()  # Simulate different worker with cold RAM map
+            self.assertEqual(unmask_user_id(masked), num_u)
+
+        # 2. Trailing letters -> appends 3-4 letter meaningful word and statelessly unmasks
+        for word_u in (
+            "@nguyenkhang:xchat247.com",
+            "@yukoxtest:xchat247.com",
+            "@vietquang:xchat247.com",
+            "@lelan_:xchat247.com",
+        ):
+            lp = word_u[1:].split(":", 1)[0]
+            sfx = get_mask_suffix(lp)
+            self.assertIn(len(sfx), (3, 4), f"{lp} -> {sfx}")
+            self.assertIn(sfx, _MEANINGFUL_MASK_WORDS)
+            masked = mask_user_id(word_u)
+            _UNMASK_LOCALPART_MAP.clear()  # Simulate different worker with cold RAM map
+            self.assertEqual(unmask_user_id(masked), word_u)
+
+        # 3. Collision protection: if default masked output happens to match an existing
+        #    real registered user, mask automatically picks next non-colliding suffix AND
+        #    unmask_user_id NEVER corrupts the real registered user!
+        clear_mask_caches_for_test()
+        first_sfx = get_mask_suffix("hung")
+        colliding_real_lp = f"hung{first_sfx}"
+        register_known_real_localparts(["hung", colliding_real_lp, "yukobulon"])
+
+        new_sfx = get_mask_suffix("hung")
+        self.assertNotEqual(new_sfx, first_sfx)
+        self.assertNotEqual(f"hung{new_sfx}", colliding_real_lp)
+        # Real user @hung<first_sfx> stays 100% untouched by unmask_user_id!
+        self.assertEqual(
+            unmask_user_id(f"@{colliding_real_lp}:xchat247.com"),
+            f"@{colliding_real_lp}:xchat247.com",
+        )
+        # Masked @hung<new_sfx> unmasks cleanly back to @hung
+        _UNMASK_LOCALPART_MAP.clear()
+        self.assertEqual(
+            unmask_user_id(f"@hung{new_sfx}:xchat247.com"),
+            "@hung:xchat247.com",
+        )
+
+        # 3b. Cross-worker newly-registered-user unmask: even on a worker whose
+        #     _KNOWN_REAL_LOCALPARTS was primed at boot BEFORE @minhkhang / @khach2026
+        #     registered on synapse-main, unmask_user_id immediately decodes their masks!
+        masked_new_word = mask_user_id("@minhkhang:xchat247.com")
+        masked_new_digit = mask_user_id("@khach2026:xchat247.com")
+        _UNMASK_LOCALPART_MAP.clear()  # Cold worker B that hasn't refreshed _KNOWN_REAL_LOCALPARTS yet
+        self.assertEqual(
+            unmask_user_id(masked_new_word), "@minhkhang:xchat247.com"
+        )
+        self.assertEqual(
+            unmask_user_id(masked_new_digit), "@khach2026:xchat247.com"
+        )
+
+        # 4. Backward compatibility for pre-upgrade 4-char masked MXIDs cached on mobile
+        legacy_masked = (
+            f"@yukobulon{_get_legacy_mask_suffix('yukobulon')}:xchat247.com"
+        )
+        self.assertEqual(
+            unmask_user_id(legacy_masked), "@yukobulon:xchat247.com"
+        )
+
+        # 5. Full name displayname ("Nguyễn Văn Nam") is NOT hidden in group rooms (only @username is masked)
+        member_ev = {
+            "type": "m.room.member",
+            "sender": "@hung:xchat247.com",
+            "state_key": "@hung:xchat247.com",
+            "content": {
+                "membership": "join",
+                "displayname": unicodedata.normalize("NFC", "Nguyễn Văn Nam"),
+            },
+        }
+        mask_event_dict_for_non_staff(
+            member_ev,
+            "@viewer:xchat247.com",
+            False,
+            SimpleNamespace(is_staff_user=lambda _u: False),
+            {"@hung:xchat247.com": 0},
+        )
+        self.assertEqual(member_ev["content"]["displayname"], "Nguyễn Văn Nam")
+        self.assertEqual(
+            member_ev["sender"], mask_user_id("@hung:xchat247.com")
+        )
+
+    async def test_vietnamese_fullname_phone_validation_and_unique_phone_store(
+        self,
+    ) -> None:
+        import sqlite3
+        import unicodedata
+        from synapse.staff_module.rest_oauth_bridge import (
+            validate_vietnamese_full_name,
+            validate_vietnamese_phone,
+        )
+        from synapse.staff_module.store import StaffStore
+
+        # 1. Full name validation (>= 2 words, NFC + NFD Vietnamese diacritics, no digits/symbols)
+        for valid_raw, expected_norm in (
+            ("  Nguyễn   Bảo   Khang ", "Nguyễn Bảo Khang"),
+            (
+                unicodedata.normalize("NFD", "Đặng Thị Thuỳ Trang"),
+                "Đặng Thị Thuỳ Trang",
+            ),
+            ("Lê An", "Lê An"),
+            ("H'Hen Niê", "H'Hen Niê"),
+        ):
+            norm, err = validate_vietnamese_full_name(valid_raw)
+            self.assertIsNone(err, f"Unexpected error for {valid_raw!r}: {err}")
+            self.assertEqual(norm, expected_norm)
+
+        for invalid_name in (
+            "",
+            "   ",
+            "Khang",
+            "NguyễnBảoKhang",
+            "Nguyễn Khang 123",
+            "Nguyễn @Khang",
+            "A B",
+        ):
+            norm, err = validate_vietnamese_full_name(invalid_name)
+            self.assertIsNone(norm, f"Should reject {invalid_name!r}")
+            self.assertIsNotNone(err)
+
+        # 2. Vietnamese mobile phone validation & normalization
+        for valid_ph, expected_ph in (
+            ("0912345678", "0912345678"),
+            ("0912 345 678", "0912345678"),
+            ("+84 912-345-678", "0912345678"),
+            ("84356789012", "0356789012"),
+            ("0559123456", "0559123456"),
+            ("0798123456", "0798123456"),
+            ("0868123456", "0868123456"),
+        ):
+            norm_p, err_p = validate_vietnamese_phone(valid_ph)
+            self.assertIsNone(
+                err_p, f"Unexpected error for {valid_ph!r}: {err_p}"
+            )
+            self.assertEqual(norm_p, expected_ph)
+
+        for bad_ph in (
+            "",
+            "091234567",       # 9 digits
+            "09123456789",     # 11 digits
+            "01681234567",     # old 11-digit prefix
+            "02438223344",     # landline 02x
+            "0951234567",      # retired 095 prefix
+            "0412345678",      # non-mobile 04x
+            "0000000000",
+            "+14155552671",    # non-VN country code
+        ):
+            norm_p, err_p = validate_vietnamese_phone(bad_ph)
+            self.assertIsNone(norm_p, f"Should reject phone {bad_ph!r}")
+            self.assertIsNotNone(err_p)
+
+        # 3. Unique phone number enforcement + automatic release when old owner is deactivated
+        mem_conn = sqlite3.connect(":memory:")
+        mem_conn.executescript(
+            """
+            CREATE TABLE users (
+                name TEXT PRIMARY KEY,
+                deactivated INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO users VALUES ('@u1:test', 0), ('@u2:test', 0);
+            """
+        )
+        mem_conn.commit()
+
+        class _SqlitePool:
+            async def runInteraction(self, _desc, fn):
+                c = mem_conn.cursor()
+                try:
+                    res = fn(c)
+                    mem_conn.commit()
+                    return res
+                except Exception:
+                    mem_conn.rollback()
+                    raise
+
+        hs = SimpleNamespace(
+            config=SimpleNamespace(
+                worker=SimpleNamespace(run_background_tasks=False)
+            ),
+            get_datastores=lambda: SimpleNamespace(
+                main=SimpleNamespace(db_pool=_SqlitePool())
+            ),
+        )
+        store = StaffStore(hs)
+        try:
+            self.assertFalse(await store.is_phone_number_taken("0912345678"))
+            self.assertTrue(
+                await store.user_profile_register_atomic(
+                    "@u1:test", "Nguyễn Văn Một", "0912345678"
+                )
+            )
+            self.assertTrue(await store.is_phone_number_taken("0912345678"))
+
+            # Duplicate phone number for a different active account -> rejected!
+            self.assertFalse(
+                await store.user_profile_register_atomic(
+                    "@u2:test", "Trần Thị Hai", "0912345678"
+                )
+            )
+
+            # Once @u1:test is deactivated by admin, phone 0912345678 is released for @u2:test!
+            mem_conn.execute(
+                "UPDATE users SET deactivated = 1 WHERE name = '@u1:test'"
+            )
+            mem_conn.commit()
+            self.assertFalse(await store.is_phone_number_taken("0912345678"))
+            self.assertTrue(
+                await store.user_profile_register_atomic(
+                    "@u2:test", "Trần Thị Hai", "0912345678"
+                )
+            )
+        finally:
+            mem_conn.close()
+
 
 
 

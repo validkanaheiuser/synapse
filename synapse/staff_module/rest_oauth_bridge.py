@@ -38,11 +38,13 @@ import logging
 import re
 import secrets
 import time
+import unicodedata
 import urllib.parse
 from collections import deque
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple
 
 from synapse.api.errors import Codes, LoginError, SynapseError
+from synapse.staff_filter import register_known_real_user
 from synapse.http.server import (
     respond_with_html,
     respond_with_redirect,
@@ -1229,6 +1231,69 @@ def _render_oauth_error_page(server_name: str, message: str) -> str:
 </html>"""
 
 
+_VN_FULLNAME_WORD_RE = re.compile(
+    r"^[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+"
+    r"(?:['’-][A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+)*$"
+)
+_VN_MOBILE_PHONE_RE = re.compile(
+    r"^0(?:3[2-9]|5[25689]|7[06-9]|8[1-9]|9[0-46-9])[0-9]{7}$"
+)
+
+
+def validate_vietnamese_full_name(
+    raw_name: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate & normalize a Vietnamese full name (`>= 2` words, letters only).
+    Returns `(normalized_nfc_name, error_message_vi)`."""
+    cleaned = unicodedata.normalize(
+        "NFC", " ".join(str(raw_name or "").strip().split())
+    )
+    if not cleaned:
+        return None, "Vui lòng nhập họ và tên của bạn."
+    if len(cleaned) < 3 or len(cleaned) > 80:
+        return None, "Họ và tên phải có độ dài từ 3 đến 80 ký tự."
+    words = cleaned.split(" ")
+    if len(words) < 2:
+        return (
+            None,
+            "Họ và tên phải gồm từ 2 chữ trở lên (ví dụ: Nguyễn Văn A).",
+        )
+    for w in words:
+        if not _VN_FULLNAME_WORD_RE.match(w):
+            return (
+                None,
+                "Họ và tên chỉ được chứa chữ cái và khoảng trắng (không dùng số hoặc ký tự đặc biệt).",
+            )
+    if max(len(w) for w in words) < 2:
+        return (
+            None,
+            "Họ và tên không hợp lệ, vui lòng nhập đầy đủ họ và tên (ví dụ: Nguyễn Văn A).",
+        )
+    return cleaned, None
+
+
+def validate_vietnamese_phone(
+    raw_phone: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate & normalize a Vietnamese mobile phone number to 10-digit
+    `0xxxxxxxxx` format across all active VN mobile carrier prefixes.
+    Returns `(normalized_phone, error_message_vi)`."""
+    s = str(raw_phone or "").strip()
+    if not s:
+        return None, "Vui lòng nhập số điện thoại."
+    compact = re.sub(r"[\s.\-()]+", "", s)
+    if compact.startswith("+84"):
+        compact = "0" + compact[3:]
+    elif compact.startswith("84") and len(compact) == 11:
+        compact = "0" + compact[2:]
+    if not _VN_MOBILE_PHONE_RE.match(compact):
+        return (
+            None,
+            "Số điện thoại không đúng định dạng di động Việt Nam (10 số, ví dụ: 0912345678).",
+        )
+    return compact, None
+
+
 def _render_authorize_page(
     *,
     server_name: str,
@@ -1238,6 +1303,8 @@ def _render_authorize_page(
     recaptcha_site_key: str,
     oauth_params: Dict[str, str],
     username_val: str = "",
+    full_name_val: str = "",
+    phone_val: str = "",
     error_msg: str = "",
 ) -> str:
     esc = html.escape
@@ -1296,6 +1363,28 @@ def _render_authorize_page(
         else ""
     )
 
+    profile_reg_section = (
+        f"""<div class="field">
+      <label for="full_name">Họ và tên</label>
+      <div class="input-box">
+        <input type="text" id="full_name" name="full_name"
+               value="{esc(full_name_val, True)}" placeholder="Ví dụ: Nguyễn Văn A"
+               maxlength="80" autocomplete="name" required>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="phone">Số điện thoại</label>
+      <div class="input-box">
+        <input type="tel" id="phone" name="phone" inputmode="tel"
+               value="{esc(phone_val, True)}" placeholder="Ví dụ: 0912345678"
+               maxlength="20" autocomplete="tel" required>
+      </div>
+    </div>"""
+        if is_reg
+        else ""
+    )
+
     user_hint = (
         '<div class="hint">Từ 3–32 ký tự: chữ thường (a-z), chữ số (0-9) và . _ -</div>'
         if is_reg
@@ -1315,6 +1404,8 @@ def _render_authorize_page(
     <div style="position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden" aria-hidden="true">
       <input type="text" name="website_url" value="" tabindex="-1" autocomplete="off">
     </div>
+
+    {profile_reg_section}
 
     <div class="field">
       <label for="username">Tên đăng nhập</label>
@@ -1428,7 +1519,7 @@ function setLoading(active) {{
   card.classList.toggle('is-loading', active);
   btn.disabled = active;
   btn.setAttribute('aria-busy', active ? 'true' : 'false');
-  document.querySelectorAll('#auth-form input[type="text"], #auth-form input[type="password"]').forEach(function(inp) {{
+  document.querySelectorAll('#auth-form input[type="text"], #auth-form input[type="tel"], #auth-form input[type="password"]').forEach(function(inp) {{
     if (active) inp.setAttribute('readonly', 'readonly');
     else inp.removeAttribute('readonly');
   }});
@@ -1443,16 +1534,62 @@ window.addEventListener('pageshow', function(ev) {{
   if (!form) return;
   var isReg = {'true' if is_reg else 'false'};
   var hasCaptcha = {'true' if show_captcha else 'false'};
+  var fnEl = document.getElementById('full_name');
+  var phEl = document.getElementById('phone');
   var uEl = document.getElementById('username');
   var pEl = document.getElementById('password');
   var cEl = document.getElementById('password_confirm');
-  [uEl, pEl, cEl].forEach(function(el) {{
+  [fnEl, phEl, uEl, pEl, cEl].forEach(function(el) {{
     if (el) el.addEventListener('input', function() {{ el.classList.remove('is-invalid'); }});
   }});
   form.addEventListener('submit', function(ev) {{
     if (isSubmitting) {{
       ev.preventDefault();
       return;
+    }}
+    if (isReg) {{
+      var rawFn = fnEl ? (fnEl.value || '').trim().replace(/\\s+/g, ' ') : '';
+      if (rawFn.normalize) rawFn = rawFn.normalize('NFC');
+      if (!rawFn) {{
+        ev.preventDefault();
+        showAlert('Vui lòng nhập họ và tên của bạn.', fnEl);
+        return;
+      }}
+      var fnWords = rawFn.split(' ');
+      if (rawFn.length < 3 || rawFn.length > 80 || fnWords.length < 2) {{
+        ev.preventDefault();
+        showAlert('Họ và tên phải gồm từ 2 chữ trở lên (ví dụ: Nguyễn Văn A).', fnEl);
+        return;
+      }}
+      var fnWordRe = /^[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+(?:['\u2019-][A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+)*$/;
+      var fnMaxW = 0;
+      for (var wi = 0; wi < fnWords.length; wi++) {{
+        if (!fnWordRe.test(fnWords[wi])) {{
+          ev.preventDefault();
+          showAlert('Họ và tên chỉ được chứa chữ cái và khoảng trắng.', fnEl);
+          return;
+        }}
+        if (fnWords[wi].length > fnMaxW) fnMaxW = fnWords[wi].length;
+      }}
+      if (fnMaxW < 2) {{
+        ev.preventDefault();
+        showAlert('Họ và tên không hợp lệ, vui lòng nhập đầy đủ họ và tên.', fnEl);
+        return;
+      }}
+      var rawPh = phEl ? (phEl.value || '').trim() : '';
+      if (!rawPh) {{
+        ev.preventDefault();
+        showAlert('Vui lòng nhập số điện thoại.', phEl);
+        return;
+      }}
+      var normPh = rawPh.replace(/[\\s.\\-()]+/g, '');
+      if (normPh.indexOf('+84') === 0) normPh = '0' + normPh.slice(3);
+      else if (normPh.indexOf('84') === 0 && normPh.length === 11) normPh = '0' + normPh.slice(2);
+      if (!/^0(?:3[2-9]|5[25689]|7[06-9]|8[1-9]|9[0-46-9])[0-9]{{7}}$/.test(normPh)) {{
+        ev.preventDefault();
+        showAlert('Số điện thoại không đúng định dạng di động Việt Nam (10 số, ví dụ: 0912345678).', phEl);
+        return;
+      }}
     }}
     var rawU = (uEl.value || '').trim();
     if (rawU.charAt(0) === '@') rawU = rawU.slice(1);
@@ -1916,6 +2053,12 @@ class OAuthAuthorizeServlet(RestServlet):
         if form_mode not in ("login", "register"):
             form_mode = expected_mode
 
+        raw_full_name = (
+            form.get("full_name") or _arg_str(request, "full_name")
+        ).strip()
+        raw_phone = (
+            form.get("phone") or _arg_str(request, "phone")
+        ).strip()
         raw_username = (form.get("username") or _arg_str(request, "username")).strip()
         localpart = _normalize_localpart(raw_username, self.hs.hostname)
         password = form.get("password") if "password" in form else _arg_str(request, "password")
@@ -1957,6 +2100,8 @@ class OAuthAuthorizeServlet(RestServlet):
                 recaptcha_site_key=site_key if captcha_configured else "",
                 oauth_params=oauth_params_retry,
                 username_val=localpart,
+                full_name_val=raw_full_name,
+                phone_val=raw_phone,
                 error_msg=message,
             )
             respond_with_html(request, 200, page)
@@ -2009,10 +2154,28 @@ class OAuthAuthorizeServlet(RestServlet):
         if form_mode == "register":
             if not reg_enabled:
                 return _fail("Máy chủ hiện đã đóng tự đăng ký tài khoản mới.")
+            norm_full_name, fn_err = validate_vietnamese_full_name(raw_full_name)
+            if fn_err or not norm_full_name:
+                return _fail(fn_err or "Vui lòng nhập họ và tên hợp lệ.")
+            norm_phone, ph_err = validate_vietnamese_phone(raw_phone)
+            if ph_err or not norm_phone:
+                return _fail(ph_err or "Vui lòng nhập số điện thoại Việt Nam hợp lệ.")
             if len(localpart) < 3 or len(localpart) > 32:
                 return _fail("Tên đăng nhập phải có độ dài từ 3 đến 32 ký tự.")
             if password != password_confirm:
                 return _fail("Mật khẩu nhập lại không khớp.")
+
+            try:
+                await reg_handler.check_username(localpart)
+            except SynapseError as e:
+                return _fail(_friendly_synapse_error(e))
+
+            phone_taken_fn = getattr(self.store, "is_phone_number_taken", None)
+            if callable(phone_taken_fn) and await phone_taken_fn(norm_phone):
+                return _fail(
+                    "Số điện thoại này đã được sử dụng để đăng ký tài khoản khác."
+                )
+
             if not _OAUTH_GUARD.check_rate(
                 f"reg_quota:{client_ip}", limit=4, window_sec=600.0
             ):
@@ -2039,12 +2202,40 @@ class OAuthAuthorizeServlet(RestServlet):
                 pass
 
             try:
-                await reg_handler.check_username(localpart)
                 pw_hash = await auth_handler.hash(password)
                 user_id = await reg_handler.register_user(
                     localpart=localpart,
                     password_hash=pw_hash,
+                    default_display_name=norm_full_name,
                 )
+                register_known_real_user(user_id)
+                reg_prof_fn = getattr(
+                    self.store, "user_profile_register_atomic", None
+                )
+                if callable(reg_prof_fn):
+                    claimed = await reg_prof_fn(
+                        user_id=user_id,
+                        full_name=norm_full_name,
+                        phone_number=norm_phone,
+                    )
+                    if not claimed:
+                        try:
+                            from .forge import fake_requester
+
+                            await self.hs.get_deactivate_account_handler().deactivate_account(
+                                user_id,
+                                erase_data=True,
+                                requester=fake_requester(self.hs, user_id),
+                                by_admin=True,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "STAFF OAuth2: rollback on concurrent duplicate phone failed",
+                                exc_info=True,
+                            )
+                        return _fail(
+                            "Số điện thoại này đã được sử dụng để đăng ký tài khoản khác."
+                        )
             except SynapseError as e:
                 return _fail(_friendly_synapse_error(e))
             except Exception:

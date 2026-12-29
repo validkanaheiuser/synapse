@@ -108,6 +108,30 @@ class StaffModule:
                 )
                 raise
 
+            try:
+                sync_fn = getattr(
+                    self._store, "sync_real_localparts_cache", None
+                )
+                if callable(sync_fn):
+                    cnt = await sync_fn()
+                else:
+                    from synapse.staff_filter import (
+                        register_known_real_localparts,
+                    )
+
+                    all_users = await self._store.list_all_localparts()
+                    register_known_real_localparts(all_users)
+                    cnt = len(all_users)
+                logger.info(
+                    "STAFF: primed mask collision registry with %d real accounts",
+                    cnt,
+                )
+            except Exception:
+                logger.warning(
+                    "STAFF: non-fatal error priming mask collision registry",
+                    exc_info=True,
+                )
+
         clock.call_when_running(
             lambda: defer.ensureDeferred(_prime_then_record())
         )
@@ -201,6 +225,17 @@ class StaffModule:
                 ),
                 Duration(seconds=interval),
             )
+            sync_lp_fn = getattr(
+                self._store, "sync_real_localparts_cache", None
+            )
+            if callable(sync_lp_fn):
+                clock.looping_call(
+                    lambda: self._hs.run_as_background_process(
+                        "staff_sync_real_localparts",
+                        sync_lp_fn,
+                    ),
+                    Duration(seconds=interval),
+                )
             logger.info(
                 "STAFF: enabled periodic allow-list refresh every %ds",
                 interval,
