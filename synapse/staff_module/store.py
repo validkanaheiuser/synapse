@@ -2257,6 +2257,7 @@ class StaffStore:
         display_name: Optional[str],
         user_agent: Optional[str],
         is_oauth2: bool,
+        last_seen: int = 0,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Classify a logged-in Matrix device into
         `(family, human_label)` where `family` is one of
@@ -2265,6 +2266,12 @@ class StaffStore:
         ua_l = ua.lower()
         dn = (display_name or "").strip()
         dn_l = dn.lower()
+
+        # Ignore E2EE cross-signing pseudo-devices and unused staff-provisioned placeholders
+        if dn_l.endswith("signing key"):
+            return None, None
+        if dn_l == "staff-provisioned" and not ua and not is_oauth2 and last_seen <= 0:
+            return None, None
 
         if (
             is_oauth2
@@ -2290,7 +2297,31 @@ class StaffStore:
         if "element-desktop-hihi/" in ua_l or "element hihi" in dn_l:
             return "element_desktop_new", "Element Desktop (Mới)"
 
-        if ua or dn:
+        # Only classify as Element Classic when we have actual client evidence
+        # (a real User-Agent, a non-zero last_seen session, or an explicit client display_name)
+        if ua or last_seen > 0 or (
+            dn
+            and any(
+                kw in dn_l
+                for kw in (
+                    "element",
+                    "riot",
+                    "android",
+                    "ios",
+                    "iphone",
+                    "ipad",
+                    "chrome",
+                    "firefox",
+                    "safari",
+                    "edge",
+                    "windows",
+                    "mac",
+                    "linux",
+                    "web",
+                    "desktop",
+                )
+            )
+        ):
             if "android" in ua_l or "matrixandroidsdk" in ua_l or "android" in dn_l:
                 return "element_classic", "Element Classic (Android)"
             if (
@@ -2334,13 +2365,27 @@ class StaffStore:
             return default_resp
 
         def _query_txn(txn):
-            txn.execute(
-                "SELECT device_id, display_name FROM devices WHERE user_id = ?",
-                (user_id,),
-            )
-            dev_rows = list(txn.fetchall())
+            try:
+                txn.execute(
+                    "SELECT device_id, display_name, hidden, user_agent, last_seen "
+                    "FROM devices WHERE user_id = ?",
+                    (user_id,),
+                )
+                dev_rows = [
+                    (r[0], r[1], bool(r[2]), r[3], int(r[4] or 0))
+                    for r in txn.fetchall()
+                ]
+            except Exception:
+                txn.execute(
+                    "SELECT device_id, display_name FROM devices WHERE user_id = ?",
+                    (user_id,),
+                )
+                dev_rows = [
+                    (r[0], r[1], False, None, 0) for r in txn.fetchall()
+                ]
 
             latest_ip_by_dev: Dict[str, Tuple[Optional[str], int]] = {}
+            hist_ip_rows: List[Tuple[str, Optional[str], int]] = []
             try:
                 txn.execute(
                     "SELECT device_id, user_agent, last_seen FROM user_ips "
@@ -2348,11 +2393,13 @@ class StaffStore:
                     (user_id,),
                 )
                 for d_id, ua_val, ls_val in txn.fetchall():
-                    if d_id and d_id not in latest_ip_by_dev:
-                        latest_ip_by_dev[str(d_id)] = (
-                            str(ua_val) if ua_val is not None else None,
-                            int(ls_val or 0),
-                        )
+                    ua_s = str(ua_val) if ua_val is not None else None
+                    ls_i = int(ls_val or 0)
+                    d_s = str(d_id or "")
+                    if len(hist_ip_rows) < 16:
+                        hist_ip_rows.append((d_s, ua_s, ls_i))
+                    if d_s and d_s not in latest_ip_by_dev:
+                        latest_ip_by_dev[d_s] = (ua_s, ls_i)
             except Exception:
                 pass
 
@@ -2399,6 +2446,7 @@ class StaffStore:
             return (
                 dev_rows,
                 latest_ip_by_dev,
+                hist_ip_rows,
                 oauth_devs,
                 pusher_rows,
                 (classic_ts, elx_ts, desk_new_ts),
@@ -2408,6 +2456,7 @@ class StaffStore:
             (
                 dev_rows,
                 latest_ip_by_dev,
+                hist_ip_rows,
                 oauth_devs,
                 pusher_rows,
                 (classic_ts, elx_ts, desk_new_ts),
@@ -2436,16 +2485,21 @@ class StaffStore:
         active_families: Set[str] = set()
         best_dev_by_family: Dict[str, Tuple[int, str, str]] = {}
 
-        for raw_dev_id, raw_dn in dev_rows:
+        for raw_dev_id, raw_dn, is_hidden, dev_ua, dev_ls in dev_rows:
+            if is_hidden:
+                continue
             dev_id = str(raw_dev_id or "")
             if not dev_id:
                 continue
-            ua, last_seen = latest_ip_by_dev.get(dev_id, (None, 0))
+            ip_ua, ip_ls = latest_ip_by_dev.get(dev_id, (None, 0))
+            ua = ip_ua or (str(dev_ua) if dev_ua is not None else None)
+            last_seen = max(ip_ls, dev_ls)
             is_oauth = dev_id in oauth_devs
             fam, label = self._classify_device_client_family(
                 str(raw_dn) if raw_dn is not None else None,
                 ua,
                 is_oauth,
+                last_seen=last_seen,
             )
             if not fam or not label:
                 continue
@@ -2454,10 +2508,27 @@ class StaffStore:
             if prev_best is None or last_seen >= prev_best[0]:
                 best_dev_by_family[fam] = (last_seen, dev_id, label)
 
+        # Enrich historical labels from user_ips when user logged out of active client devices
+        hist_best_by_family: Dict[str, Tuple[int, Optional[str], str]] = {}
+        if not active_families:
+            for h_dev_id, h_ua, h_ls in hist_ip_rows:
+                h_fam, h_lbl = self._classify_device_client_family(
+                    None, h_ua, False, last_seen=h_ls
+                )
+                if h_fam and h_lbl and h_fam not in hist_best_by_family:
+                    hist_best_by_family[h_fam] = (
+                        h_ls,
+                        h_dev_id or None,
+                        h_lbl,
+                    )
+
         candidate_families = (
             active_families
             if active_families
-            else {f for f, ts_val in mode_ts_by_family.items() if ts_val > 0}
+            else (
+                {f for f, ts_val in mode_ts_by_family.items() if ts_val > 0}
+                | set(hist_best_by_family.keys())
+            )
         )
         if not candidate_families:
             return default_resp
@@ -2467,7 +2538,15 @@ class StaffStore:
         for fam in ("element_x", "element_desktop_new", "element_classic"):
             if fam not in candidate_families:
                 continue
-            dev_ts = best_dev_by_family[fam][0] if fam in best_dev_by_family else 0
+            dev_ts = (
+                best_dev_by_family[fam][0]
+                if fam in best_dev_by_family
+                else (
+                    hist_best_by_family[fam][0]
+                    if fam in hist_best_by_family
+                    else 0
+                )
+            )
             eff_ts = max(dev_ts, mode_ts_by_family.get(fam, 0))
             if eff_ts > winner_ts:
                 winner_ts = eff_ts
@@ -2477,11 +2556,20 @@ class StaffStore:
             return default_resp
 
         dev_tuple = best_dev_by_family.get(winner_family)
-        winner_device_id = dev_tuple[1] if dev_tuple else None
+        hist_tuple = hist_best_by_family.get(winner_family)
+        winner_device_id = (
+            dev_tuple[1]
+            if dev_tuple
+            else (hist_tuple[1] if hist_tuple else None)
+        )
         winner_label = (
             dev_tuple[2]
             if dev_tuple
-            else fallback_labels.get(winner_family, "Chưa xác định")
+            else (
+                hist_tuple[2]
+                if hist_tuple
+                else fallback_labels.get(winner_family, "Chưa xác định")
+            )
         )
 
         # Evaluate active pushers matching the winning client family

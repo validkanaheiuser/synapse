@@ -1981,6 +1981,24 @@ class UserClientTypeAndGroupCallBlockerTestCase(IsolatedAsyncioTestCase):
             )
             self.assertEqual(info_staff["recommended_call"], "element_call")
 
+            # User who logged out of Element X iOS leaving only cross-signing keys + staff-provisioned
+            # MUST still resolve to element_x / Element X (iOS) from modes + historical user_ips!
+            c.execute(
+                "INSERT INTO devices VALUES ('@amzios:test', 'KEY1', 'master signing key'), ('@amzios:test', 'PROV1', 'staff-provisioned')"
+            )
+            c.execute(
+                "INSERT INTO user_ips VALUES ('@amzios:test', 'OLD_IOS', 'Element X/26.12.3 (iPhone 15 Pro Max; iOS 26.2.0)', 4_000_000)"
+            )
+            await store.record_user_client_mode_now(
+                "@amzios:test", "elementx", now_ms=4_100_000
+            )
+            info_amzios = await store.resolve_user_last_client_info(
+                "@amzios:test"
+            )
+            self.assertEqual(info_amzios["last_client_family"], "element_x")
+            self.assertEqual(info_amzios["client_label"], "Element X (iOS)")
+            self.assertEqual(info_amzios["recommended_call"], "element_call")
+
             # Test touch_user_client_mode throttle (30s steady state, 0ms immediate on switch)
             bg_tasks.clear()
             store.touch_user_client_mode("@u1:test", "classic")
