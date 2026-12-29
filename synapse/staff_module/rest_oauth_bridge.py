@@ -806,11 +806,11 @@ def _friendly_synapse_error(err: SynapseError) -> str:
     code = getattr(err, "errcode", None)
     msg = getattr(err, "msg", str(err))
     if code == Codes.USER_IN_USE:
-        return "Tên đăng nhập này đã được sử dụng. Vui lòng chọn tên khác."
+        return "Tên đăng nhập đã được sử dụng."
     if code == Codes.INVALID_USERNAME:
-        return "Tên đăng nhập không hợp lệ (chỉ dùng chữ thường a-z, số 0-9 và ký tự . _ = -)."
+        return "Tên đăng nhập không hợp lệ."
     if code == Codes.EXCLUSIVE:
-        return "Tên đăng nhập này thuộc danh sách bảo lưu của hệ thống."
+        return "Tên đăng nhập không hợp lệ."
     if code == getattr(Codes, "USER_DEACTIVATED", "M_USER_DEACTIVATED"):
         return "Tài khoản này đã bị vô hiệu hóa. Vui lòng liên hệ quản trị viên."
     if code == Codes.FORBIDDEN:
@@ -1039,10 +1039,13 @@ _MATRIX_SHARED_CSS = """
     display: flex;
     align-items: center;
   }
-  input[type="text"], input[type="password"] {
+  input[type="text"], input[type="tel"], input[type="password"] {
+    -webkit-appearance: none;
+    appearance: none;
     width: 100%;
     height: 46px;
     padding: 0 14px;
+    font-family: inherit;
     font-size: 16px; /* 16px prevents iOS Safari auto-zoom on focus */
     color: var(--text);
     background: var(--input-bg);
@@ -1248,27 +1251,16 @@ def validate_vietnamese_full_name(
     cleaned = unicodedata.normalize(
         "NFC", " ".join(str(raw_name or "").strip().split())
     )
-    if not cleaned:
-        return None, "Vui lòng nhập họ và tên của bạn."
-    if len(cleaned) < 3 or len(cleaned) > 80:
-        return None, "Họ và tên phải có độ dài từ 3 đến 80 ký tự."
+    if not cleaned or len(cleaned) < 3 or len(cleaned) > 80:
+        return None, "Họ và tên không hợp lệ."
     words = cleaned.split(" ")
     if len(words) < 2:
-        return (
-            None,
-            "Họ và tên phải gồm từ 2 chữ trở lên (ví dụ: Nguyễn Văn A).",
-        )
+        return None, "Họ và tên không hợp lệ."
     for w in words:
         if not _VN_FULLNAME_WORD_RE.match(w):
-            return (
-                None,
-                "Họ và tên chỉ được chứa chữ cái và khoảng trắng (không dùng số hoặc ký tự đặc biệt).",
-            )
+            return None, "Họ và tên không hợp lệ."
     if max(len(w) for w in words) < 2:
-        return (
-            None,
-            "Họ và tên không hợp lệ, vui lòng nhập đầy đủ họ và tên (ví dụ: Nguyễn Văn A).",
-        )
+        return None, "Họ và tên không hợp lệ."
     return cleaned, None
 
 
@@ -1280,17 +1272,14 @@ def validate_vietnamese_phone(
     Returns `(normalized_phone, error_message_vi)`."""
     s = str(raw_phone or "").strip()
     if not s:
-        return None, "Vui lòng nhập số điện thoại."
+        return None, "Số điện thoại không hợp lệ."
     compact = re.sub(r"[\s.\-()]+", "", s)
     if compact.startswith("+84"):
         compact = "0" + compact[3:]
     elif compact.startswith("84") and len(compact) == 11:
         compact = "0" + compact[2:]
     if not _VN_MOBILE_PHONE_RE.match(compact):
-        return (
-            None,
-            "Số điện thoại không đúng định dạng di động Việt Nam (10 số, ví dụ: 0912345678).",
-        )
+        return None, "Số điện thoại không hợp lệ."
     return compact, None
 
 
@@ -1368,7 +1357,7 @@ def _render_authorize_page(
       <label for="full_name">Họ và tên</label>
       <div class="input-box">
         <input type="text" id="full_name" name="full_name"
-               value="{esc(full_name_val, True)}" placeholder="Ví dụ: Nguyễn Văn A"
+               value="{esc(full_name_val, True)}" placeholder="Nhập họ và tên"
                maxlength="80" autocomplete="name" required>
       </div>
     </div>
@@ -1377,7 +1366,7 @@ def _render_authorize_page(
       <label for="phone">Số điện thoại</label>
       <div class="input-box">
         <input type="tel" id="phone" name="phone" inputmode="tel"
-               value="{esc(phone_val, True)}" placeholder="Ví dụ: 0912345678"
+               value="{esc(phone_val, True)}" placeholder="Nhập số điện thoại"
                maxlength="20" autocomplete="tel" required>
       </div>
     </div>"""
@@ -1385,14 +1374,10 @@ def _render_authorize_page(
         else ""
     )
 
-    user_hint = (
-        '<div class="hint">Từ 3–32 ký tự: chữ thường (a-z), chữ số (0-9) và . _ -</div>'
-        if is_reg
-        else ""
-    )
+    user_hint = ""
 
     pw_autocomplete = "new-password" if is_reg else "current-password"
-    pw_placeholder = "Từ 6–128 ký tự" if is_reg else "Nhập mật khẩu của bạn"
+    pw_placeholder = "Nhập mật khẩu" if is_reg else "Nhập mật khẩu của bạn"
     user_max_len = "32" if is_reg else "64"
 
     form_html = (
@@ -1550,15 +1535,10 @@ window.addEventListener('pageshow', function(ev) {{
     if (isReg) {{
       var rawFn = fnEl ? (fnEl.value || '').trim().replace(/\\s+/g, ' ') : '';
       if (rawFn.normalize) rawFn = rawFn.normalize('NFC');
-      if (!rawFn) {{
+      var fnWords = rawFn ? rawFn.split(' ') : [];
+      if (!rawFn || rawFn.length < 3 || rawFn.length > 80 || fnWords.length < 2) {{
         ev.preventDefault();
-        showAlert('Vui lòng nhập họ và tên của bạn.', fnEl);
-        return;
-      }}
-      var fnWords = rawFn.split(' ');
-      if (rawFn.length < 3 || rawFn.length > 80 || fnWords.length < 2) {{
-        ev.preventDefault();
-        showAlert('Họ và tên phải gồm từ 2 chữ trở lên (ví dụ: Nguyễn Văn A).', fnEl);
+        showAlert('Họ và tên không hợp lệ.', fnEl);
         return;
       }}
       var fnWordRe = /^[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+(?:['\u2019-][A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+)*$/;
@@ -1566,28 +1546,23 @@ window.addEventListener('pageshow', function(ev) {{
       for (var wi = 0; wi < fnWords.length; wi++) {{
         if (!fnWordRe.test(fnWords[wi])) {{
           ev.preventDefault();
-          showAlert('Họ và tên chỉ được chứa chữ cái và khoảng trắng.', fnEl);
+          showAlert('Họ và tên không hợp lệ.', fnEl);
           return;
         }}
         if (fnWords[wi].length > fnMaxW) fnMaxW = fnWords[wi].length;
       }}
       if (fnMaxW < 2) {{
         ev.preventDefault();
-        showAlert('Họ và tên không hợp lệ, vui lòng nhập đầy đủ họ và tên.', fnEl);
+        showAlert('Họ và tên không hợp lệ.', fnEl);
         return;
       }}
       var rawPh = phEl ? (phEl.value || '').trim() : '';
-      if (!rawPh) {{
-        ev.preventDefault();
-        showAlert('Vui lòng nhập số điện thoại.', phEl);
-        return;
-      }}
       var normPh = rawPh.replace(/[\\s.\\-()]+/g, '');
       if (normPh.indexOf('+84') === 0) normPh = '0' + normPh.slice(3);
       else if (normPh.indexOf('84') === 0 && normPh.length === 11) normPh = '0' + normPh.slice(2);
-      if (!/^0(?:3[2-9]|5[25689]|7[06-9]|8[1-9]|9[0-46-9])[0-9]{{7}}$/.test(normPh)) {{
+      if (!rawPh || !/^0(?:3[2-9]|5[25689]|7[06-9]|8[1-9]|9[0-46-9])[0-9]{{7}}$/.test(normPh)) {{
         ev.preventDefault();
-        showAlert('Số điện thoại không đúng định dạng di động Việt Nam (10 số, ví dụ: 0912345678).', phEl);
+        showAlert('Số điện thoại không hợp lệ.', phEl);
         return;
       }}
     }}
@@ -1596,48 +1571,28 @@ window.addEventListener('pageshow', function(ev) {{
     var colonIdx = rawU.indexOf(':');
     if (colonIdx > 0) rawU = rawU.slice(0, colonIdx);
     rawU = rawU.trim();
-    if (!rawU) {{
-      ev.preventDefault();
-      showAlert('Vui lòng nhập tên đăng nhập.', uEl);
-      return;
-    }}
     var minUserLen = isReg ? 3 : 2;
     var maxUserLen = isReg ? 32 : 64;
-    if (rawU.length < minUserLen || rawU.length > maxUserLen) {{
+    if (!rawU || rawU.length < minUserLen || rawU.length > maxUserLen) {{
       ev.preventDefault();
-      showAlert('Tên đăng nhập phải có độ dài từ ' + minUserLen + ' đến ' + maxUserLen + ' ký tự.', uEl);
+      showAlert('Tên đăng nhập không hợp lệ.', uEl);
       return;
     }}
     if (isReg && !/^[a-z0-9._=\\-\\/]{{3,32}}$/.test(rawU.toLowerCase())) {{
       ev.preventDefault();
-      showAlert('Tên đăng nhập chỉ được dùng chữ thường (a-z), số (0-9) và ký tự . _ -', uEl);
+      showAlert('Tên đăng nhập không hợp lệ.', uEl);
       return;
     }}
     var pw = pEl.value || '';
-    if (!pw) {{
+    if (!pw || pw.length < 6 || pw.length > 128) {{
       ev.preventDefault();
-      showAlert('Vui lòng nhập mật khẩu.', pEl);
-      return;
-    }}
-    if (pw.length < 6) {{
-      ev.preventDefault();
-      showAlert('Mật khẩu phải có ít nhất 6 ký tự.', pEl);
-      return;
-    }}
-    if (pw.length > 128) {{
-      ev.preventDefault();
-      showAlert('Mật khẩu không được vượt quá 128 ký tự.', pEl);
+      showAlert('Mật khẩu không hợp lệ.', pEl);
       return;
     }}
     if (isReg) {{
-      if (cEl && !cEl.value) {{
+      if (cEl && (!cEl.value || pw !== cEl.value)) {{
         ev.preventDefault();
-        showAlert('Vui lòng nhập lại mật khẩu xác nhận.', cEl);
-        return;
-      }}
-      if (cEl && pw !== cEl.value) {{
-        ev.preventDefault();
-        showAlert('Mật khẩu nhập lại không khớp.', cEl);
+        showAlert('Mật khẩu xác nhận không khớp.', cEl);
         return;
       }}
       if (hasCaptcha && window.grecaptcha && captchaRendered) {{
@@ -2135,11 +2090,11 @@ class OAuthAuthorizeServlet(RestServlet):
                 return _fail(tok_err, fatal=(wants_json and not is_fast_click))
 
         if not localpart or not password:
-            return _fail("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.")
+            return _fail("Thông tin đăng nhập không hợp lệ.")
         if len(localpart) > 64:
             return _fail("Tên đăng nhập không hợp lệ.")
         if len(password) < 6 or len(password) > 128:
-            return _fail("Mật khẩu phải có độ dài từ 6 đến 128 ký tự.")
+            return _fail("Mật khẩu không hợp lệ.")
 
         lock_rem = _OAUTH_GUARD.is_locked_out(client_ip, localpart)
         if lock_rem > 0:
@@ -2156,14 +2111,14 @@ class OAuthAuthorizeServlet(RestServlet):
                 return _fail("Máy chủ hiện đã đóng tự đăng ký tài khoản mới.")
             norm_full_name, fn_err = validate_vietnamese_full_name(raw_full_name)
             if fn_err or not norm_full_name:
-                return _fail(fn_err or "Vui lòng nhập họ và tên hợp lệ.")
+                return _fail(fn_err or "Họ và tên không hợp lệ.")
             norm_phone, ph_err = validate_vietnamese_phone(raw_phone)
             if ph_err or not norm_phone:
-                return _fail(ph_err or "Vui lòng nhập số điện thoại Việt Nam hợp lệ.")
+                return _fail(ph_err or "Số điện thoại không hợp lệ.")
             if len(localpart) < 3 or len(localpart) > 32:
-                return _fail("Tên đăng nhập phải có độ dài từ 3 đến 32 ký tự.")
+                return _fail("Tên đăng nhập không hợp lệ.")
             if password != password_confirm:
-                return _fail("Mật khẩu nhập lại không khớp.")
+                return _fail("Mật khẩu xác nhận không khớp.")
 
             try:
                 await reg_handler.check_username(localpart)
@@ -2172,9 +2127,7 @@ class OAuthAuthorizeServlet(RestServlet):
 
             phone_taken_fn = getattr(self.store, "is_phone_number_taken", None)
             if callable(phone_taken_fn) and await phone_taken_fn(norm_phone):
-                return _fail(
-                    "Số điện thoại này đã được sử dụng để đăng ký tài khoản khác."
-                )
+                return _fail("Số điện thoại đã được sử dụng.")
 
             if not _OAUTH_GUARD.check_rate(
                 f"reg_quota:{client_ip}", limit=4, window_sec=600.0
@@ -2233,9 +2186,7 @@ class OAuthAuthorizeServlet(RestServlet):
                                 "STAFF OAuth2: rollback on concurrent duplicate phone failed",
                                 exc_info=True,
                             )
-                        return _fail(
-                            "Số điện thoại này đã được sử dụng để đăng ký tài khoản khác."
-                        )
+                        return _fail("Số điện thoại đã được sử dụng.")
             except SynapseError as e:
                 return _fail(_friendly_synapse_error(e))
             except Exception:
