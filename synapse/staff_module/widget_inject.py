@@ -761,6 +761,46 @@ class WidgetInjector:
         )
         return True
 
+    async def _replace_event_in_pins(
+        self,
+        room_id: str,
+        staff_user: str,
+        old_event_id: str,
+        new_event_id: str,
+    ) -> bool:
+        """Atomically replace `old_event_id` with `new_event_id` in `m.room.pinned_events`."""
+        state = self._hs.get_storage_controllers().state
+        try:
+            pin_ev = await state.get_current_state_event(
+                room_id, PINNED_EVENTS_TYPE, ""
+            )
+        except Exception:
+            pin_ev = None
+
+        current_pinned: List[str] = []
+        if pin_ev is not None and isinstance(pin_ev.content, Mapping):
+            raw_list = pin_ev.content.get("pinned")
+            if isinstance(raw_list, (list, tuple)):
+                current_pinned = [x for x in raw_list if isinstance(x, str)]
+
+        new_pinned = [new_event_id] + [
+            x
+            for x in current_pinned
+            if x != old_event_id and x != new_event_id
+        ]
+        if new_pinned == current_pinned:
+            return False
+
+        await send_event_as(
+            self._hs,
+            sender=staff_user,
+            room_id=room_id,
+            event_type=PINNED_EVENTS_TYPE,
+            content={"pinned": new_pinned},
+            state_key="",
+        )
+        return True
+
     async def _prune_redacted_pins(
         self, room_id: str, staff_user: str
     ) -> Optional[str]:
@@ -832,6 +872,7 @@ class WidgetInjector:
         main = self._hs.get_datastores().main
 
         # Verify tracked message still exists and was not redacted.
+        orig_ev = None
         if tracked is not None:
             try:
                 orig_ev = await main.get_event(
@@ -839,8 +880,10 @@ class WidgetInjector:
                 )
                 if orig_ev is None or orig_ev.internal_metadata.is_redacted():
                     tracked = None
+                    orig_ev = None
             except Exception:
                 tracked = None
+                orig_ev = None
 
         if tracked is None:
             try:
@@ -878,8 +921,15 @@ class WidgetInjector:
 
         pinned_ev_id = tracked["event_id"]
         sender = tracked.get("staff_user") or staff_user
+        orig_ev_content = getattr(orig_ev, "content", None)
+        orig_matches_desired = (
+            isinstance(orig_ev_content, Mapping)
+            and orig_ev_content.get("body") == msg_content.get("body")
+            and orig_ev_content.get("formatted_body")
+            == msg_content.get("formatted_body")
+        )
 
-        if tracked.get("content_hash") == content_hash:
+        if tracked.get("content_hash") == content_hash and orig_matches_desired:
             try:
                 repinned = await self._ensure_event_pinned(
                     room_id, sender, pinned_ev_id
@@ -902,29 +952,52 @@ class WidgetInjector:
                     "reason": repr(e),
                 }
 
+        # Rotate to a fresh event_id instead of m.replace-editing in place:
+        # Element X (`TimelineFocus::PinnedEvents`) caches pinned events by
+        # event_id in SQLite EventCache and ignores later m.replace edits for
+        # the top Pinned Banner until m.room.pinned_events changes to a new ID.
+        # Rotating also eliminates the "(edited)" badge on the support card.
+        pin_sender = staff_user if await self._is_staff(staff_user) else sender
         try:
-            await send_replace_edit_as(
+            new_msg_ev = await send_event_as(
                 self._hs,
-                sender=sender,
+                sender=pin_sender,
                 room_id=room_id,
-                original_event_id=pinned_ev_id,
-                new_content=msg_content,
+                event_type="m.room.message",
+                content=msg_content,
             )
-            await self._ensure_event_pinned(room_id, sender, pinned_ev_id)
+            await self._replace_event_in_pins(
+                room_id, pin_sender, pinned_ev_id, new_msg_ev.event_id
+            )
             await self._store.dm_pinned_link_upsert(
                 room_id=room_id,
-                staff_user=sender,
-                event_id=pinned_ev_id,
+                staff_user=pin_sender,
+                event_id=new_msg_ev.event_id,
                 content_hash=content_hash,
             )
+            try:
+                await stealth_redact_event(
+                    self._hs,
+                    self._store,
+                    pinned_ev_id,
+                    edited_by="staff_pinned_links_rotate",
+                    room_id_hint=room_id,
+                )
+            except Exception:
+                logger.warning(
+                    "STAFF: failed stealth-redacting rotated pinned link %s in %s",
+                    pinned_ev_id,
+                    room_id,
+                    exc_info=True,
+                )
             return {
                 "room_id": room_id,
                 "status": "refreshed",
-                "event_id": pinned_ev_id,
+                "event_id": new_msg_ev.event_id,
             }
         except Exception as e:
             logger.exception(
-                "STAFF: failed updating pinned links message %s in %s",
+                "STAFF: failed rotating pinned links message %s in %s",
                 pinned_ev_id,
                 room_id,
             )

@@ -792,10 +792,30 @@ class SlidingSyncHandler:
             # `has_new_gap == true` in `matrix-rust-sdk` (`RoomEventCacheState::handle_sync`),
             # triggering `shrink_to_last_reloaded_chunk()` -> `VectorDiff::Clear` + `Append`,
             # which assigns a fresh `TimelineUniqueId` and swaps the image live in-room.
-            if timeline_from_bound is not None and any(
-                fe.event.type == "m.room.message"
-                and is_media_replace_content(fe.event.content)
-                for fe in timeline_events
+            staff_store = getattr(self.hs, "_staff_store", None)
+            has_stealth_redact_in_window = False
+            if timeline_from_bound is not None and staff_store is not None:
+                for fe in timeline_events:
+                    ev = fe.event
+                    if ev.type == EventTypes.Redaction:
+                        redacts_id = getattr(ev, "redacts", None) or (
+                            ev.content or {}
+                        ).get("redacts")
+                        if staff_store.is_stealth_redaction(
+                            redacts_id, ev.event_id, ev.sender
+                        ) or await staff_store.is_stealth_redacted(
+                            redacts_id, ev.event_id
+                        ):
+                            has_stealth_redact_in_window = True
+                            break
+
+            if timeline_from_bound is not None and (
+                has_stealth_redact_in_window
+                or any(
+                    fe.event.type == "m.room.message"
+                    and is_media_replace_content(fe.event.content)
+                    for fe in timeline_events
+                )
             ):
                 refresh_limit = max(room_sync_config.timeline_limit, 20)
                 (

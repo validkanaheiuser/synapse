@@ -540,10 +540,23 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
             )
             return _fake_event(ev_id, "m.room.message", sender, new_content)
 
+        stealth_redacted_ids: list[str] = []
+
+        async def fake_stealth_redact_event(
+            hs, store, event_id, edited_by, room_id_hint=None
+        ):
+            stealth_redacted_ids.append(event_id)
+            ev_obj = self.events_db.get(event_id)
+            if ev_obj is not None:
+                ev_obj.internal_metadata.is_redacted = lambda: True
+            return {"event_id": event_id, "status": "ok"}
+
         orig_send = widget_inject.send_event_as
         orig_replace = widget_inject.send_replace_edit_as
+        orig_stealth = widget_inject.stealth_redact_event
         widget_inject.send_event_as = fake_send_event_as
         widget_inject.send_replace_edit_as = fake_send_replace_edit_as
+        widget_inject.stealth_redact_event = fake_stealth_redact_event
         try:
             inj = WidgetInjector(self.hs, self.store)
             w1 = [
@@ -595,7 +608,9 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
                 len(self.sent_events) + len(self.replaced_events), before_count
             )
 
-            # 3. Third sync with updated links: edits original message in place via m.replace
+            # 3. Third sync with updated links: rotates to a fresh event_id,
+            #    atomically swaps m.room.pinned_events (forcing Element X Pinned
+            #    Banner refresh with no "(edited)" badge), and stealth-redacts old ID.
             w_updated = w1 + [
                 {
                     "widget_id": "w3",
@@ -609,19 +624,23 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
                 "!dm:test", self.staff, desired_widgets=w_updated
             )
             self.assertEqual(res3["status"], "refreshed")
-            self.assertEqual(len(self.replaced_events), 1)
+            self.assertNotEqual(res3["event_id"], res1["event_id"])
+            self.assertEqual(len(self.replaced_events), 0)
+            self.assertIn(res1["event_id"], stealth_redacted_ids)
             self.assertEqual(
-                self.replaced_events[0]["original_event_id"], res1["event_id"]
+                self.current_state[(PINNED_EVENTS_TYPE, "")].content["pinned"],
+                [res3["event_id"]],
             )
+            new_ev_obj = self.events_db[res3["event_id"]]
             self.assertEqual(
-                self.replaced_events[0]["new_content"]["body"],
+                new_ev_obj.content["body"],
                 "📌 HỖ TRỢ NHANH 📌\n"
                 "• 🔷 Link 1\n"
                 "• 🔷 Link 2\n"
                 "• 🔷 Link 3",
             )
             self.assertEqual(
-                self.replaced_events[0]["new_content"]["formatted_body"],
+                new_ev_obj.content["formatted_body"],
                 "<h2><strong>📌 HỖ TRỢ NHANH 📌</strong></h2>"
                 "<ul>"
                 '<li>🔷 <a href="https://one.example"><strong>Link 1</strong></a></li>'
@@ -629,6 +648,27 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
                 '<li>🔷 <a href="https://three.example"><strong>Link 3</strong></a></li>'
                 "</ul>",
             )
+
+            # 3b. Legacy m.replace-edited event migration: if DB hash matches
+            #     desired hash, but original EventBase content still holds old
+            #     pre-edit text ("Link 1 | Link 2 | Link 3"), sync rotates it
+            #     to a clean unedited event_id once and then becomes noop.
+            self.events_db[res3["event_id"]].content["body"] = "Link 1 | Link 2 | Link 3"
+            res3b = await inj.sync_pinned_links_for_dm(
+                "!dm:test", self.staff, desired_widgets=w_updated
+            )
+            self.assertEqual(res3b["status"], "refreshed")
+            self.assertNotEqual(res3b["event_id"], res3["event_id"])
+            self.assertIn(res3["event_id"], stealth_redacted_ids)
+            self.assertEqual(
+                self.current_state[(PINNED_EVENTS_TYPE, "")].content["pinned"],
+                [res3b["event_id"]],
+            )
+
+            res3c = await inj.sync_pinned_links_for_dm(
+                "!dm:test", self.staff, desired_widgets=w_updated
+            )
+            self.assertEqual(res3c["status"], "noop")
 
             # 4. Fourth sync when all widgets removed: unpins cleanly
             res4 = await inj.sync_pinned_links_for_dm(
@@ -641,6 +681,7 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
         finally:
             widget_inject.send_event_as = orig_send
             widget_inject.send_replace_edit_as = orig_replace
+            widget_inject.stealth_redact_event = orig_stealth
 
 
 class ElementXOAuthBridgeTestCase(IsolatedAsyncioTestCase):
