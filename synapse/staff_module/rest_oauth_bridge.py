@@ -518,8 +518,76 @@ def verify_oauth_challenge_token(
     return None
 
 
+_DEFAULT_ALLOWED_PUBLIC_HOSTS = ("matrix.catto.lol",)
+_PUBLIC_HOST_TO_API_TAG = {
+    "matrix.catto.lol": "catto",
+}
+
+
+def _get_allowed_public_hosts(hs: Optional["HomeServer"]) -> Set[str]:
+    hosts: Set[str] = set(_DEFAULT_ALLOWED_PUBLIC_HOSTS)
+    if hs is not None:
+        staff_cfg = getattr(getattr(hs, "config", None), "staff", None)
+        extra = (
+            getattr(staff_cfg, "staff_allowed_public_hosts", None)
+            if staff_cfg is not None
+            else None
+        )
+        if extra:
+            for item in extra:
+                h = str(item or "").strip().rstrip("/").lower()
+                if h.startswith("https://"):
+                    h = h[8:]
+                elif h.startswith("http://"):
+                    h = h[7:]
+                if h:
+                    hosts.add(h)
+    return hosts
+
+
+def resolve_public_baseurl(
+    hs: "HomeServer", request: Optional["SynapseRequest"] = None
+) -> str:
+    """Resolve the external public `https://<host>` base URL (without trailing slash)
+    for the current request.
+
+    Honours `X-Worker-Public-Host` (stripped by HAProxy unless authenticated with
+    `X-CF-Worker-Secret`) ONLY when the hostname is in `staff.allowed_public_hosts`
+    (e.g. `matrix.catto.lol`), falling back cleanly to `hs.config.server.public_baseurl`
+    (`https://xchat247.com`) for all direct requests."""
+    default_base = str(hs.config.server.public_baseurl or "").rstrip("/")
+    if request is None:
+        return default_base
+    worker_host = _req_header_str(request, b"X-Worker-Public-Host").strip().lower()
+    if worker_host:
+        if worker_host.startswith("https://"):
+            worker_host = worker_host[8:]
+        worker_host = worker_host.rstrip("/")
+        if worker_host in _get_allowed_public_hosts(hs):
+            return f"https://{worker_host}"
+    return default_base
+
+
+def resolve_public_api_tag(
+    hs: "HomeServer", request: Optional["SynapseRequest"] = None
+) -> str:
+    """Return the short allowlisted `api` tag (`'catto'` for `matrix.catto.lol`,
+    or `''` for default `xchat247.com`) passed to `auth.html` on Google Bucket."""
+    if request is None:
+        return ""
+    worker_host = _req_header_str(request, b"X-Worker-Public-Host").strip().lower()
+    if worker_host.startswith("https://"):
+        worker_host = worker_host[8:]
+    worker_host = worker_host.rstrip("/")
+    if worker_host in _get_allowed_public_hosts(hs):
+        return _PUBLIC_HOST_TO_API_TAG.get(worker_host, "")
+    return ""
+
+
 def _allowed_cors_origins(hs: "HomeServer") -> Set[str]:
     origins: Set[str] = {"https://storage.googleapis.com"}
+    for host in _get_allowed_public_hosts(hs):
+        origins.add(f"https://{host}")
     try:
         base_url = hs.config.server.public_baseurl.rstrip("/")
         p = urllib.parse.urlsplit(base_url)
@@ -652,8 +720,12 @@ def build_elementx_oauth_metadata(
     """Build MSC2965 / RFC 8414 OAuth 2.0 Authorization Server Metadata.
     When requested by the genuine native Element X mobile SDK, attaches a
     cryptographic IP-bound launch ticket (`elx_k`) and account app capability
-    (`elx_app`) so static GCS bucket URLs cannot be opened directly in browsers."""
-    base_url = hs.config.server.public_baseurl.rstrip("/")
+    (`elx_app`) so static GCS bucket URLs cannot be opened directly in browsers.
+    When accessed via an authenticated Cloudflare Worker (`X-Worker-Public-Host:
+    matrix.catto.lol`), dynamically advertises `https://matrix.catto.lol/oauth2/*`
+    and tags the Google Bucket URL with `api=catto`."""
+    base_url = resolve_public_baseurl(hs, request)
+    api_tag = resolve_public_api_tag(hs, request)
     issuer = f"{base_url}/oauth2"
     staff_cfg = getattr(hs.config, "staff", None)
     ext_authz = (
@@ -677,10 +749,16 @@ def build_elementx_oauth_metadata(
         client_ip = _get_real_client_ip(request)
         if ext_authz:
             ticket = mint_native_launch_ticket(hs, ip=client_ip, now_ms=now_ms)
-            authz_url = append_oauth_query_params(ext_authz, {"elx_k": ticket})
+            authz_params: Dict[str, str] = {"elx_k": ticket}
+            if api_tag:
+                authz_params["api"] = api_tag
+            authz_url = append_oauth_query_params(ext_authz, authz_params)
         if ext_acct:
             cap = compute_account_app_capability(hs)
-            acct_url = append_oauth_query_params(ext_acct, {"elx_app": cap})
+            acct_params: Dict[str, str] = {"elx_app": cap}
+            if api_tag:
+                acct_params["api"] = api_tag
+            acct_url = append_oauth_query_params(ext_acct, acct_params)
 
     return {
         "issuer": issuer,
@@ -2940,6 +3018,8 @@ def is_trusted_web_sso_redirect_url(
         return True
 
     trusted: Set[str] = set(_BUILTIN_TRUSTED_WEB_SSO_ORIGINS)
+    for host in _get_allowed_public_hosts(hs):
+        trusted.add(f"https://{host}")
     if hs is not None:
         try:
             pub = getattr(getattr(hs.config, "server", None), "public_baseurl", "") or ""
@@ -3179,15 +3259,16 @@ class StaffWebSsoRedirectServlet(RestServlet):
                 mode=mode,
                 now_ms=now_ms,
             )
-            bucket_target = append_oauth_query_params(
-                ext_authz,
-                {
-                    "view": "websso",
-                    "action": mode,
-                    "redirectUrl": redirect_url,
-                    "elx_web": web_ticket,
-                },
-            )
+            bucket_params: Dict[str, str] = {
+                "view": "websso",
+                "action": mode,
+                "redirectUrl": redirect_url,
+                "elx_web": web_ticket,
+            }
+            api_tag = resolve_public_api_tag(self.hs, request)
+            if api_tag:
+                bucket_params["api"] = api_tag
+            bucket_target = append_oauth_query_params(ext_authz, bucket_params)
             respond_with_redirect(
                 request, bucket_target.encode("utf-8"), statusCode=302
             )

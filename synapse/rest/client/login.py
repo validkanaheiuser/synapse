@@ -307,6 +307,17 @@ class LoginRestServlet(RestServlet):
 
         well_known_data = await self._well_known_builder.get_well_known()
         if well_known_data:
+            staff_cfg_wk = getattr(self.hs.config, "staff", None)
+            if staff_cfg_wk is not None and getattr(staff_cfg_wk, "staff_enabled", False):
+                from synapse.staff_module.rest_oauth_bridge import (
+                    resolve_public_baseurl,
+                )
+
+                req_base = resolve_public_baseurl(self.hs, request)
+                default_base = str(self.hs.config.server.public_baseurl or "").rstrip("/")
+                if req_base and req_base != default_base:
+                    well_known_data = dict(well_known_data)
+                    well_known_data["m.homeserver"] = {"base_url": f"{req_base}/"}
             result["well_known"] = well_known_data
         return 200, result
 

@@ -112,6 +112,23 @@ class StaffConfig(Config):
                 for s in raw_trusted_web_sso
                 if s.strip()
             ]
+
+        raw_public_hosts = staff_config.get("allowed_public_hosts")
+        if raw_public_hosts is None:
+            self.staff_allowed_public_hosts: List[str] = ["matrix.catto.lol"]
+        else:
+            if not isinstance(raw_public_hosts, list) or not all(
+                isinstance(s, str) for s in raw_public_hosts
+            ):
+                raise ConfigError(
+                    "staff.allowed_public_hosts must be a list of strings",
+                    ("staff", "allowed_public_hosts"),
+                )
+            self.staff_allowed_public_hosts = [
+                s.strip().rstrip("/").lower()
+                for s in raw_public_hosts
+                if s.strip()
+            ]
         raw_ext_authz = staff_config.get("elementx_oauth_authorize_url")
         self.staff_elementx_oauth_authorize_url: Optional[str] = (
             raw_ext_authz.strip()

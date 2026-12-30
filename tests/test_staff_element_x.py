@@ -3286,6 +3286,100 @@ class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
                 res_post["redirect_uri"],
                 "https://app.element.io/?loginToken=syt_login_tok_999#/room/!xyz",
             )
+
+            # 6. Dual-domain parallel mode (`xchat247.com` // `matrix.catto.lol`):
+            #    Authenticated `X-Worker-Public-Host: matrix.catto.lol` rewrites OAuth2 endpoints
+            #    and tags Google Bucket links with `api=catto`, while rejecting unknown spoofed hosts!
+            from synapse.staff_module.rest_oauth_bridge import (
+                _allowed_cors_origins,
+                build_elementx_oauth_metadata,
+                is_trusted_web_sso_redirect_url,
+                resolve_public_api_tag,
+                resolve_public_baseurl,
+            )
+
+            self.assertIn("https://matrix.catto.lol", _allowed_cors_origins(hs_cfg))
+            self.assertTrue(
+                is_trusted_web_sso_redirect_url("https://matrix.catto.lol/#/", hs_cfg)
+            )
+
+            catto_elx_req = _req(
+                {
+                    "User-Agent": "Element X/26.12.3 (iPhone 15 Pro Max; iOS 26.2.0; Scale/1.00)",
+                    "X-Worker-Public-Host": "matrix.catto.lol",
+                }
+            )
+            self.assertEqual(
+                resolve_public_baseurl(hs_cfg, catto_elx_req),
+                "https://matrix.catto.lol",
+            )
+            self.assertEqual(resolve_public_api_tag(hs_cfg, catto_elx_req), "catto")
+
+            hs_cfg.config.staff.staff_elementx_oauth_account_url = (
+                "https://storage.googleapis.com/serving-webs/auth.html?view=account"
+            )
+            catto_meta = build_elementx_oauth_metadata(hs_cfg, request=catto_elx_req)
+            self.assertEqual(catto_meta["issuer"], "https://matrix.catto.lol/oauth2")
+            self.assertEqual(
+                catto_meta["token_endpoint"], "https://matrix.catto.lol/oauth2/token"
+            )
+            self.assertEqual(
+                catto_meta["registration_endpoint"],
+                "https://matrix.catto.lol/oauth2/register",
+            )
+            self.assertIn("api=catto", catto_meta["authorization_endpoint"])
+            self.assertIn("api=catto", catto_meta["account_management_uri"])
+
+            # Direct `xchat247.com` Element X request remains 100% unchanged (no `api=catto`)
+            direct_elx_req = _req(
+                {
+                    "User-Agent": "Element X/26.12.3 (iPhone 15 Pro Max; iOS 26.2.0; Scale/1.00)",
+                }
+            )
+            direct_meta = build_elementx_oauth_metadata(hs_cfg, request=direct_elx_req)
+            self.assertEqual(direct_meta["issuer"], "https://xchat247.com/oauth2")
+            self.assertNotIn("api=catto", direct_meta["authorization_endpoint"])
+
+            # Unknown host in `X-Worker-Public-Host` is strictly ignored
+            evil_host_req = _req(
+                {
+                    "User-Agent": "Element X/26.12.3 (iPhone 15 Pro Max; iOS 26.2.0; Scale/1.00)",
+                    "X-Worker-Public-Host": "evil.attacker.example",
+                }
+            )
+            self.assertEqual(
+                resolve_public_baseurl(hs_cfg, evil_host_req),
+                "https://xchat247.com",
+            )
+
+            # Web SSO redirect via `matrix.catto.lol` tags bucket redirect with `api=catto`
+            captured_redirects.clear()
+            catto_web_req = SimpleNamespace(
+                args={
+                    b"redirectUrl": [b"https://app.element.io/#/"],
+                    b"org.matrix.msc3824.action": [b"login"],
+                },
+                setHeader=lambda *a: None,
+                getHeader=lambda h: (
+                    b"matrix.catto.lol"
+                    if (
+                        h
+                        in (
+                            b"X-Worker-Public-Host",
+                            b"x-worker-public-host",
+                            "X-Worker-Public-Host",
+                            "x-worker-public-host",
+                        )
+                    )
+                    else None
+                ),
+                getClientIP=lambda: "198.51.100.99",
+            )
+            await servlet.on_GET(catto_web_req)
+            self.assertEqual(len(captured_redirects), 1)
+            self.assertIn(
+                "api=catto", captured_redirects[0][1].decode("utf-8")
+            )
         finally:
             bridge_mod.respond_with_html = orig_html
             bridge_mod.respond_with_redirect = orig_redir
