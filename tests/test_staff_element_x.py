@@ -3201,6 +3201,91 @@ class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
                     b"https://app.element.io/?loginToken=syt_login_tok_999#/",
                 ),
             )
+
+            # 5. External Google Bucket mode: /login/sso/redirect issues 302 to auth.html?view=websso&elx_web=...,
+            #    and OAuthWebSsoServlet enforces single-open burn + Full Name + Unique Phone -> loginToken JSON!
+            from urllib.parse import parse_qs, urlsplit
+            from synapse.staff_module.rest_oauth_bridge import OAuthWebSsoServlet
+
+            hs_cfg.config.staff.staff_elementx_oauth_authorize_url = (
+                "https://storage.googleapis.com/serving-webs/auth.html"
+            )
+            captured_redirects.clear()
+            await servlet.on_GET(
+                _form_req(
+                    {
+                        "redirectUrl": "https://app.element.io/#/room/!xyz",
+                        "org.matrix.msc3824.action": "register",
+                    }
+                )
+            )
+            self.assertEqual(len(captured_redirects), 1)
+            self.assertEqual(captured_redirects[0][0], 302)
+            bucket_url = captured_redirects[0][1].decode("utf-8")
+            self.assertTrue(
+                bucket_url.startswith(
+                    "https://storage.googleapis.com/serving-webs/auth.html?"
+                )
+            )
+            b_qs = {k: v[0] for k, v in parse_qs(urlsplit(bucket_url).query).items()}
+            self.assertEqual(b_qs["view"], "websso")
+            self.assertEqual(b_qs["action"], "register")
+            self.assertEqual(b_qs["redirectUrl"], "https://app.element.io/#/room/!xyz")
+            self.assertIn("elx_web", b_qs)
+
+            web_json_srv = OAuthWebSsoServlet(hs_cfg, hs_cfg._staff_store)
+
+            def _bucket_req(args_map: dict[str, str], origin: str = "https://storage.googleapis.com"):
+                return SimpleNamespace(
+                    args={k.encode("utf-8"): [v.encode("utf-8")] for k, v in args_map.items()},
+                    setHeader=lambda *a: None,
+                    getHeader=lambda h: (
+                        origin.encode("latin1")
+                        if (h in (b"Origin", b"origin", "Origin", "origin"))
+                        else None
+                    ),
+                    getClientIP=lambda: "198.51.100.88",
+                )
+
+            # 1st boot load succeeds and mints challenge_token
+            st_b1, res_b1 = await web_json_srv.on_GET(
+                _bucket_req({**b_qs, "format": "json"})
+            )
+            self.assertEqual(st_b1, 200)
+            self.assertTrue(res_b1["ok"])
+            self.assertEqual(res_b1["mode"], "register")
+
+            # 2nd boot load (F5 reload / copied link) is burned -> 403 fatal!
+            st_b2, res_b2 = await web_json_srv.on_GET(
+                _bucket_req({**b_qs, "format": "json"})
+            )
+            self.assertEqual(st_b2, 403)
+            self.assertTrue(res_b2["fatal"])
+
+            # Submit registration > 1.2s later -> returns redirect_uri with loginToken before #fragment
+            hs_cfg.get_clock = lambda: SimpleNamespace(time_msec=lambda: 105_000)
+            st_post, res_post = await web_json_srv.on_POST(
+                _bucket_req(
+                    {
+                        **b_qs,
+                        "format": "json",
+                        "form_mode": "register",
+                        "challenge_token": res_b1["challenge_token"],
+                        "full_name": "Lê Thu Thảo",
+                        "phone": "0938777666",
+                        "username": "thuthaoweb",
+                        "password": "Password123!",
+                        "password_confirm": "Password123!",
+                    }
+                )
+            )
+            self.assertEqual(st_post, 200)
+            self.assertTrue(res_post["ok"])
+            self.assertTrue(res_post["trusted_redirect"])
+            self.assertEqual(
+                res_post["redirect_uri"],
+                "https://app.element.io/?loginToken=syt_login_tok_999#/room/!xyz",
+            )
         finally:
             bridge_mod.respond_with_html = orig_html
             bridge_mod.respond_with_redirect = orig_redir
