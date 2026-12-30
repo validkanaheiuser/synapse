@@ -85,6 +85,7 @@ class AuthIssuerServlet(RestServlet):
             self._config.staff, "staff_elementx_oauth_bridge", False
         ):
             from synapse.staff_module.rest_oauth_bridge import (
+                _is_native_elementx_sdk_request,
                 build_elementx_oauth_metadata,
             )
 
@@ -92,6 +93,13 @@ class AuthIssuerServlet(RestServlet):
                 b"Cache-Control",
                 b"private, no-store, no-cache, max-age=0",
             )
+            request.setHeader(b"Vary", b"User-Agent, Origin, X-STAFF-Client")
+            if not _is_native_elementx_sdk_request(request):
+                raise SynapseError(
+                    404,
+                    "OIDC discovery has not been configured on this homeserver",
+                    Codes.NOT_FOUND,
+                )
             meta = build_elementx_oauth_metadata(self._hs, request=request)
             return 200, {"issuer": meta["issuer"]}
 
@@ -164,6 +172,7 @@ class AuthMetadataServlet(RestServlet):
             self._config.staff, "staff_elementx_oauth_bridge", False
         ):
             from synapse.staff_module.rest_oauth_bridge import (
+                _is_native_elementx_sdk_request,
                 build_elementx_oauth_metadata,
             )
 
@@ -171,6 +180,13 @@ class AuthMetadataServlet(RestServlet):
                 b"Cache-Control",
                 b"private, no-store, no-cache, max-age=0",
             )
+            request.setHeader(b"Vary", b"User-Agent, Origin, X-STAFF-Client")
+            if not _is_native_elementx_sdk_request(request):
+                raise SynapseError(
+                    404,
+                    "OIDC discovery has not been configured on this homeserver",
+                    Codes.NOT_FOUND,
+                )
             return 200, build_elementx_oauth_metadata(self._hs, request=request)
 
         else:

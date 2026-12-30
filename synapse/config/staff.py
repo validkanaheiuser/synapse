@@ -74,6 +74,44 @@ class StaffConfig(Config):
         self.staff_elementx_oauth_bridge = bool(
             staff_config.get("elementx_oauth_bridge", True)
         )
+        self.staff_force_web_sso = bool(
+            staff_config.get("force_web_sso", True)
+        )
+        raw_console_origins = staff_config.get("console_origins")
+        if raw_console_origins is None:
+            self.staff_console_origins: List[str] = [
+                "https://svchat3.domainchung.com"
+            ]
+        else:
+            if not isinstance(raw_console_origins, list) or not all(
+                isinstance(s, str) for s in raw_console_origins
+            ):
+                raise ConfigError(
+                    "staff.console_origins must be a list of strings",
+                    ("staff", "console_origins"),
+                )
+            self.staff_console_origins = [
+                s.strip().rstrip("/").lower()
+                for s in raw_console_origins
+                if s.strip()
+            ]
+
+        raw_trusted_web_sso = staff_config.get("web_sso_trusted_origins")
+        if raw_trusted_web_sso is None:
+            self.staff_web_sso_trusted_origins: List[str] = []
+        else:
+            if not isinstance(raw_trusted_web_sso, list) or not all(
+                isinstance(s, str) for s in raw_trusted_web_sso
+            ):
+                raise ConfigError(
+                    "staff.web_sso_trusted_origins must be a list of strings",
+                    ("staff", "web_sso_trusted_origins"),
+                )
+            self.staff_web_sso_trusted_origins = [
+                s.strip().rstrip("/").lower()
+                for s in raw_trusted_web_sso
+                if s.strip()
+            ]
         raw_ext_authz = staff_config.get("elementx_oauth_authorize_url")
         self.staff_elementx_oauth_authorize_url: Optional[str] = (
             raw_ext_authz.strip()

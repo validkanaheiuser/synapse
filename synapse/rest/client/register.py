@@ -539,6 +539,15 @@ class RegisterRestServlet(RestServlet):
             )
 
         # == Normal User Registration == (everyone else)
+        from synapse.staff_filter import should_force_web_sso_request
+
+        if should_force_web_sso_request(request, self.hs):
+            raise SynapseError(
+                403,
+                "Web clients must register via Single Sign-On (SSO).",
+                Codes.FORBIDDEN,
+            )
+
         if not self._registration_enabled:
             raise SynapseError(403, "Registration has been disabled", Codes.FORBIDDEN)
 

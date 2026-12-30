@@ -2838,6 +2838,323 @@ class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
         self.assertNotEqual(kh1_ev["unsigned"]["prev_content"]["displayname"], "khachhang1amz")
         self.assertEqual(immutable_prev["displayname"], "khachhang1amz")
 
+    async def test_element_web_forced_sso_isolates_browsers_and_preserves_classic_staff_elementx(
+        self,
+    ) -> None:
+        from synapse.staff_filter import should_force_web_sso_request
+        from synapse.staff_module.rest_oauth_bridge import (
+            StaffWebSsoRedirectServlet,
+            append_login_token_to_redirect_url,
+            is_trusted_web_sso_redirect_url,
+            mint_oauth_challenge_token,
+            validate_web_sso_redirect_url,
+        )
+
+        hs_cfg = SimpleNamespace(
+            hostname="xchat247.com",
+            get_clock=lambda: SimpleNamespace(time_msec=lambda: 100_000),
+            config=SimpleNamespace(
+                server=SimpleNamespace(public_baseurl="https://xchat247.com/"),
+                key=SimpleNamespace(form_secret="web_sso_unit_secret_987654321"),
+                registration=SimpleNamespace(enable_registration=True),
+                captcha=SimpleNamespace(
+                    enable_registration_captcha=False,
+                    recaptcha_public_key="",
+                    recaptcha_private_key="",
+                ),
+                worker=SimpleNamespace(worker_app="synapse.app.generic_worker"),
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_force_web_sso=True,
+                    staff_header_name="X-STAFF-Client",
+                    staff_header_value="1",
+                    staff_console_origins=["https://svchat3.domainchung.com"],
+                    staff_web_sso_trusted_origins=[],
+                ),
+            ),
+        )
+
+        def _req(headers: dict[str, str]):
+            low = {k.lower().encode("latin1"): v.encode("latin1") for k, v in headers.items()}
+
+            def _get_hdr(name):
+                key = name.lower() if isinstance(name, bytes) else str(name).lower().encode("latin1")
+                return low.get(key)
+
+            return SimpleNamespace(getHeader=_get_hdr, getClientIP=lambda: "203.0.113.10")
+
+        # 1. Regular Element Web (PC & Mobile browsers) and stock unpatched Element Desktop -> FORCED SSO (True)
+        self.assertTrue(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "Origin": "https://app.element.io",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0 Safari/537.36",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertTrue(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "Origin": "https://app.element.io",
+                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) Mobile/15E148 Safari/604.1",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertTrue(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) element-desktop Chrome/136.0.0.0 Electron/36.2.0 Safari/537.36",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+
+        # 2. Staff PC (`X-STAFF-Client: 1`), Console (`svchat3.domainchung.com`), Element Classic Mobile, Element X Mobile, CLI -> EXEMPT (False)
+        self.assertFalse(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "X-STAFF-Client": "1",
+                        "Origin": "vector://vector",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) element-desktop-hihi/1.12.6 Electron/39.2.6",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertFalse(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "Origin": "https://svchat3.domainchung.com",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0 Safari/537.36",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertFalse(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "User-Agent": "Element Classic/1.6.68 (samsung SM-S947B; Android 17; MatrixAndroidSdk2 1.6.68)",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertFalse(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "User-Agent": "Element Classic/1.11.42 (iPhone 14 Pro Max; iOS 26.5; Scale/1.00)",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertFalse(
+            should_force_web_sso_request(
+                _req(
+                    {
+                        "User-Agent": "Element X/26.12.3 (iPhone 15 Pro Max; iOS 26.2.0; Scale/1.00)",
+                    }
+                ),
+                hs_cfg,
+            )
+        )
+        self.assertFalse(
+            should_force_web_sso_request(_req({"User-Agent": "curl/7.81.0"}), hs_cfg)
+        )
+
+        # 3. Redirect URL validation & query insertion BEFORE #fragment
+        self.assertEqual(
+            validate_web_sso_redirect_url("https://app.element.io/#/room/!abc:xchat247.com"),
+            "https://app.element.io/#/room/!abc:xchat247.com",
+        )
+        self.assertEqual(
+            validate_web_sso_redirect_url("http://127.0.0.1:49215/"),
+            "http://127.0.0.1:49215/",
+        )
+        for bad_redir in (
+            "",
+            "javascript:alert(1)",
+            "http://evil.example.com/cb",
+            "https://user@app.element.io/",
+            "https://app.element.io/\\evil",
+        ):
+            self.assertIsNone(validate_web_sso_redirect_url(bad_redir))
+
+        self.assertTrue(is_trusted_web_sso_redirect_url("https://app.element.io/#/", hs_cfg))
+        self.assertTrue(is_trusted_web_sso_redirect_url("http://localhost:8080/#/", hs_cfg))
+        self.assertFalse(
+            is_trusted_web_sso_redirect_url("https://unknown-thirdparty.example/#/", hs_cfg)
+        )
+        self.assertEqual(
+            append_login_token_to_redirect_url(
+                "https://app.element.io/#/room/!abc:xchat247.com", "syt_tok_123"
+            ),
+            "https://app.element.io/?loginToken=syt_tok_123#/room/!abc:xchat247.com",
+        )
+
+        # 4. End-to-end StaffWebSsoRedirectServlet GET + POST registration & login
+        taken_phones = {"0988111222"}
+        registered_users: list[tuple[str, str]] = []
+        profiles_saved: dict[str, tuple[str, str]] = {}
+
+        async def _reg_user(localpart, password_hash=None, default_display_name=None):
+            uid = f"@{localpart}:xchat247.com"
+            registered_users.append((uid, default_display_name))
+            return uid
+
+        async def _prof_atomic(user_id, full_name, phone_number):
+            if phone_number in taken_phones:
+                return False
+            taken_phones.add(phone_number)
+            profiles_saved[user_id] = (full_name, phone_number)
+            return True
+
+        hs_cfg._staff_store = SimpleNamespace(
+            is_phone_number_taken=AsyncMock(side_effect=lambda ph: ph in taken_phones),
+            user_profile_register_atomic=AsyncMock(side_effect=_prof_atomic),
+        )
+        hs_cfg.get_registration_ratelimiter = lambda: SimpleNamespace(
+            ratelimit=AsyncMock(return_value=None)
+        )
+        hs_cfg.get_auth_handler = lambda: SimpleNamespace(
+            hash=AsyncMock(return_value="hashed_pw"),
+            validate_login=AsyncMock(return_value=("@existing:xchat247.com", None)),
+            create_login_token_for_user_id=AsyncMock(return_value="syt_login_tok_999"),
+        )
+        hs_cfg.get_registration_handler = lambda: SimpleNamespace(
+            check_username=AsyncMock(return_value=True),
+            register_user=AsyncMock(side_effect=_reg_user),
+        )
+        hs_cfg.get_datastores = lambda: SimpleNamespace(
+            main=SimpleNamespace(
+                get_user_deactivated_status=AsyncMock(return_value=False),
+                get_user_locked_status=AsyncMock(return_value=False),
+            )
+        )
+
+        import synapse.staff_module.rest_oauth_bridge as bridge_mod
+
+        captured_html: list[tuple[int, str]] = []
+        captured_redirects: list[tuple[int, bytes]] = []
+        orig_html = bridge_mod.respond_with_html
+        orig_redir = bridge_mod.respond_with_redirect
+        bridge_mod.respond_with_html = lambda _r, code, html_body: captured_html.append(
+            (code, html_body)
+        )
+        bridge_mod.respond_with_redirect = (
+            lambda _r, url_b, statusCode=302: captured_redirects.append(
+                (statusCode, url_b)
+            )
+        )
+        try:
+            servlet = StaffWebSsoRedirectServlet(hs_cfg)
+
+            def _form_req(args_map: dict[str, str]):
+                return SimpleNamespace(
+                    args={k.encode("utf-8"): [v.encode("utf-8")] for k, v in args_map.items()},
+                    setHeader=lambda *a: None,
+                    getHeader=lambda *a: None,
+                    getClientIP=lambda: "198.51.100.77",
+                )
+
+            # GET register mode via MSC3824 action param
+            await servlet.on_GET(
+                _form_req(
+                    {
+                        "redirectUrl": "https://app.element.io/#/",
+                        "org.matrix.msc3824.action": "register",
+                    }
+                )
+            )
+            self.assertEqual(len(captured_html), 1)
+            self.assertIn('action="/_matrix/client/v3/login/sso/redirect"', captured_html[0][1])
+            self.assertIn('name="full_name"', captured_html[0][1])
+            self.assertIn('name="phone"', captured_html[0][1])
+
+            # POST register with duplicate phone -> rejected cleanly with Vietnamese error
+            chal_dup = mint_oauth_challenge_token(
+                hs_cfg,
+                client_id="web_sso",
+                redirect_uri="https://app.element.io/#/",
+                code_challenge="web_sso",
+                mode="register",
+                now_ms=95_000,
+            )
+            captured_html.clear()
+            await servlet.on_POST(
+                _form_req(
+                    {
+                        "redirectUrl": "https://app.element.io/#/",
+                        "action": "register",
+                        "form_mode": "register",
+                        "challenge_token": chal_dup,
+                        "full_name": "Trần Minh Quân",
+                        "phone": "0988111222",
+                        "username": "minhquanweb",
+                        "password": "Password123!",
+                        "password_confirm": "Password123!",
+                    }
+                )
+            )
+            self.assertEqual(len(captured_redirects), 0)
+            self.assertEqual(len(captured_html), 1)
+            self.assertIn("Số điện thoại đã được sử dụng.", captured_html[0][1])
+
+            # POST register with unique phone -> creates account + profile + 303 redirect with loginToken
+            chal_ok = mint_oauth_challenge_token(
+                hs_cfg,
+                client_id="web_sso",
+                redirect_uri="https://app.element.io/#/",
+                code_challenge="web_sso",
+                mode="register",
+                now_ms=95_000,
+            )
+            await servlet.on_POST(
+                _form_req(
+                    {
+                        "redirectUrl": "https://app.element.io/#/",
+                        "action": "register",
+                        "form_mode": "register",
+                        "challenge_token": chal_ok,
+                        "full_name": "Trần Minh Quân",
+                        "phone": "0912999888",
+                        "username": "minhquanweb",
+                        "password": "Password123!",
+                        "password_confirm": "Password123!",
+                    }
+                )
+            )
+            self.assertEqual(
+                registered_users, [("@minhquanweb:xchat247.com", "Trần Minh Quân")]
+            )
+            self.assertEqual(
+                profiles_saved["@minhquanweb:xchat247.com"],
+                ("Trần Minh Quân", "0912999888"),
+            )
+            self.assertEqual(
+                captured_redirects[-1],
+                (
+                    303,
+                    b"https://app.element.io/?loginToken=syt_login_tok_999#/",
+                ),
+            )
+        finally:
+            bridge_mod.respond_with_html = orig_html
+            bridge_mod.respond_with_redirect = orig_redir
+
 
 
 

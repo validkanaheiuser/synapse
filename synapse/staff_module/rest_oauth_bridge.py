@@ -736,6 +736,35 @@ def _parse_form_or_json(request: "SynapseRequest") -> Dict[str, str]:
         val = v0.decode("utf-8", errors="replace") if isinstance(v0, bytes) else str(v0)
         out[key] = val
 
+    # Defensive urlencoded POST body fallback (e.g. Content-Type with charset or synthetic Request)
+    try:
+        ctype_raw = request.getHeader(b"Content-Type") or request.getHeader(
+            b"content-type"
+        )
+        ctype_s = (
+            ctype_raw.decode("latin1", errors="ignore")
+            if isinstance(ctype_raw, bytes)
+            else str(ctype_raw or "")
+        ).lower()
+        content_stream = getattr(request, "content", None)
+        if "application/x-www-form-urlencoded" in ctype_s and content_stream is not None:
+            content_stream.seek(0)
+            raw_body = content_stream.read()
+            content_stream.seek(0)
+            if raw_body:
+                body_str = (
+                    raw_body.decode("utf-8", errors="replace")
+                    if isinstance(raw_body, bytes)
+                    else str(raw_body)
+                )
+                for bk, bvals in urllib.parse.parse_qs(
+                    body_str, keep_blank_values=True
+                ).items():
+                    if bvals:
+                        out[bk] = bvals[0]
+    except Exception:
+        pass
+
     if not out:
         try:
             body = parse_json_object_from_request(request, allow_empty_body=True)
@@ -1295,6 +1324,8 @@ def _render_authorize_page(
     full_name_val: str = "",
     phone_val: str = "",
     error_msg: str = "",
+    form_action: str = "/oauth2/authorize",
+    footer_text: str = "Bảo mật theo giao thức Matrix &bull; OAuth 2.0",
 ) -> str:
     esc = html.escape
     is_reg = mode == "register"
@@ -1383,7 +1414,7 @@ def _render_authorize_page(
     form_html = (
         ""
         if reg_closed
-        else f"""<form id="auth-form" method="POST" action="/oauth2/authorize" autocomplete="on" novalidate>
+        else f"""<form id="auth-form" method="POST" action="{esc(form_action, True)}" autocomplete="on" novalidate>
     {hidden_inputs}
     <input type="hidden" name="form_mode" value="{esc('register' if is_reg else 'login', True)}">
     <div style="position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden" aria-hidden="true">
@@ -1446,7 +1477,7 @@ def _render_authorize_page(
     {error_block}
     {form_html}
   </div>
-  <div class="footer">Bảo mật theo giao thức Matrix &bull; OAuth 2.0</div>
+  <div class="footer">{footer_text}</div>
 </div>
 <script>
 var captchaWidgetId = null;
@@ -2799,3 +2830,579 @@ def register_oauth_servlets(
     OAuthTokenServlet(hs, store).register(resource)
     OAuthRevokeServlet(hs, store).register(resource)
     OAuthAccountServlet(hs, store).register(resource)
+
+
+_BUILTIN_TRUSTED_WEB_SSO_ORIGINS = frozenset(
+    {
+        "https://app.element.io",
+        "https://develop.element.io",
+        "https://staging.element.io",
+        "https://svchat3.domainchung.com",
+    }
+)
+
+
+def validate_web_sso_redirect_url(raw_url: str) -> Optional[str]:
+    """Strictly validate a Matrix `m.login.sso` `redirectUrl` parameter.
+    Permits `https://` web hosts and local loopback `http://localhost` / `http://127.0.0.1`
+    (used by desktop Electron local callback & dev). Rejects `javascript:`, `data:`,
+    `file:`, non-loopback `http://`, `@` userinfo, backslashes, and control characters."""
+    s = str(raw_url or "").strip()
+    if not s or len(s) > 1024:
+        return None
+    if any(ch in s for ch in ("\\", "\r", "\n", "\t", "\x00", " ")):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except Exception:
+        return None
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        if host not in ("localhost", "127.0.0.1") and "." not in host:
+            return None
+        return s
+    if scheme == "http" and host in ("localhost", "127.0.0.1"):
+        return s
+    return None
+
+
+def is_trusted_web_sso_redirect_url(
+    redirect_url: str, hs: Optional["HomeServer"] = None
+) -> bool:
+    """Return True if `redirect_url` belongs to an explicitly trusted Element Web
+    origin eligible for immediate 303 redirect without an extra phishing-warning step."""
+    cleaned = validate_web_sso_redirect_url(redirect_url)
+    if not cleaned:
+        return False
+    parsed = urllib.parse.urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    scheme = (parsed.scheme or "").lower()
+    if host in ("localhost", "127.0.0.1") and scheme in ("http", "https"):
+        return True
+
+    trusted: Set[str] = set(_BUILTIN_TRUSTED_WEB_SSO_ORIGINS)
+    if hs is not None:
+        try:
+            pub = getattr(getattr(hs.config, "server", None), "public_baseurl", "") or ""
+            if pub:
+                pp = urllib.parse.urlsplit(pub.rstrip("/"))
+                if pp.scheme and pp.netloc:
+                    trusted.add(f"{pp.scheme.lower()}://{pp.netloc.lower()}")
+        except Exception:
+            pass
+        staff_cfg = getattr(getattr(hs, "config", None), "staff", None)
+        if staff_cfg is not None:
+            for attr in ("staff_console_origins", "staff_web_sso_trusted_origins"):
+                extra = getattr(staff_cfg, attr, None)
+                if extra:
+                    for item in extra:
+                        norm = str(item or "").strip().rstrip("/").lower()
+                        if norm:
+                            trusted.add(norm)
+
+    origin = f"{scheme}://{parsed.netloc.lower()}"
+    return origin in trusted
+
+
+def append_login_token_to_redirect_url(
+    redirect_url: str, login_token: str
+) -> str:
+    """Append `loginToken` to the query string BEFORE any `#fragment` (required by
+    Element Web's `vector/app.tsx`, which parses `window.location.search`)."""
+    parts = list(urllib.parse.urlsplit(redirect_url))
+    qsl = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts[3], keep_blank_values=True)
+        if k != "loginToken"
+    ]
+    qsl.append(("loginToken", login_token))
+    parts[3] = urllib.parse.urlencode(qsl)
+    return urllib.parse.urlunsplit(parts)
+
+
+def _render_web_sso_confirm_page(
+    display_domain: str,
+    final_redirect_url: str,
+    cancel_url: str = "https://google.com",
+) -> str:
+    """Anti-phishing confirmation step shown ONLY when `redirectUrl` points to an
+    unrecognized third-party HTTPS domain (official `app.element.io` auto-redirects)."""
+    esc = html.escape
+    return f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Xác nhận đăng nhập</title>
+<style>
+{_MATRIX_SHARED_CSS}
+  .cancel-link {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 44px;
+    margin-top: 10px;
+    border-radius: 12px;
+    border: 1px solid var(--input-border);
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 14.5px;
+    font-weight: 600;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }}
+  .cancel-link:hover {{
+    border-color: var(--input-hover);
+    color: var(--text);
+  }}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="card">
+    <div class="brand">
+      <div class="matrix-mark">{_MATRIX_LOGO_SVG}</div>
+      <h1>Xác nhận tiếp tục</h1>
+      <p class="subtitle">Bạn đang cấp quyền đăng nhập cho ứng dụng web tại <strong>{esc(display_domain)}</strong>. Chỉ bấm tiếp tục nếu chính bạn vừa mở trang này.</p>
+    </div>
+    <a class="submit-btn" style="text-decoration:none" href="{esc(final_redirect_url, True)}" rel="noreferrer noopener">Tiếp tục vào {esc(display_domain)}</a>
+    <a class="cancel-link" href="{esc(cancel_url, True)}" rel="noreferrer noopener">Hủy bỏ</a>
+  </div>
+  <div class="footer">Bảo mật theo giao thức Matrix &bull; Single Sign-On</div>
+</div>
+</body>
+</html>"""
+
+
+class StaffWebSsoRedirectServlet(RestServlet):
+    """Matrix `m.login.sso` + MSC3824 interactive Sign-In & Sign-Up servlet for
+    browser-based Element Web clients (`GET / POST /_matrix/client/v3/login/sso/redirect`).
+
+    Enforces the exact same Vietnamese Matrix-styled SSO UI, Vietnamese Full Name
+    (`>= 2` words), unique Vietnamese mobile phone number (`staff_user_profiles`),
+    Google reCAPTCHA v2, anti-bot honeypot, and single-use HMAC challenge token
+    while leaving Element Classic Mobile, Staff PC (`X-STAFF-Client: 1`), and
+    Element X Mobile OAuth2 100% untouched."""
+
+    from synapse.api.urls import CLIENT_API_PREFIX as _CLIENT_API_PREFIX
+    from synapse.rest.client._base import client_patterns as _client_patterns
+
+    PATTERNS = list(_client_patterns("/login/(cas|sso)/redirect$", v1=True)) + [
+        re.compile(
+            "^"
+            + _CLIENT_API_PREFIX
+            + "/(r0|v3)/login/sso/redirect/(?P<idp_id>[A-Za-z0-9_.~-]+)$"
+        )
+    ]
+    CATEGORY = "SSO requests needed for all SSO providers"
+
+    def __init__(self, hs: "HomeServer"):
+        super().__init__()
+        self.hs = hs
+
+    @property
+    def store(self) -> Optional["StaffStore"]:
+        return getattr(self.hs, "_staff_store", None)
+
+    def _captcha_settings(self) -> Tuple[bool, str, str, bool]:
+        captcha_enabled = bool(self.hs.config.captcha.enable_registration_captcha)
+        site_key = str(self.hs.config.captcha.recaptcha_public_key or "").strip()
+        secret_key = str(self.hs.config.captcha.recaptcha_private_key or "").strip()
+        configured = bool(
+            site_key
+            and secret_key
+            and not site_key.startswith("__")
+            and not secret_key.startswith("__")
+        )
+        return captcha_enabled, site_key, secret_key, configured
+
+    async def _verify_recaptcha(
+        self,
+        request: "SynapseRequest",
+        secret_key: str,
+        form: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
+        captcha_resp = (
+            (form or {}).get("g-recaptcha-response")
+            or _arg_str(request, "g-recaptcha-response")
+        ).strip()
+        if not captcha_resp:
+            return "Vui lòng tích xác nhận tôi không phải người máy (reCAPTCHA)."
+        try:
+            http_client = self.hs.get_proxied_http_client()
+            resp_body = await http_client.post_urlencoded_get_json(
+                self.hs.config.captcha.recaptcha_siteverify_api,
+                args={
+                    "secret": secret_key,
+                    "response": captcha_resp,
+                    "remoteip": _get_real_client_ip(request),
+                },
+            )
+            if not bool(resp_body.get("success")):
+                return "Xác thực reCAPTCHA không hợp lệ hoặc đã hết hạn, vui lòng thử lại."
+            return None
+        except Exception:
+            logger.exception("STAFF Web SSO: reCAPTCHA verification failed")
+            return "Không thể kết nối dịch vụ kiểm tra reCAPTCHA, vui lòng thử lại."
+
+    async def _rollback_duplicate_phone_user(self, user_id: str) -> None:
+        """Deactivate a newly created user if a concurrent transaction claimed the
+        same phone number first. Safe on both master and generic login workers."""
+        try:
+            if not getattr(self.hs.config.worker, "worker_app", None):
+                from .forge import fake_requester
+
+                await self.hs.get_deactivate_account_handler().deactivate_account(
+                    user_id,
+                    erase_data=True,
+                    requester=fake_requester(self.hs, user_id),
+                    by_admin=True,
+                )
+                return
+        except Exception:
+            logger.warning(
+                "STAFF Web SSO: master deactivate_account rollback fallback for %s",
+                user_id,
+                exc_info=True,
+            )
+        try:
+            db_pool = self.hs.get_datastores().main.db_pool
+            await db_pool.simple_update_one(
+                table="users",
+                keyvalues={"name": user_id},
+                updatevalues={"deactivated": 1},
+                desc="staff_web_sso_rollback_deactivated",
+            )
+        except Exception:
+            logger.warning(
+                "STAFF Web SSO: worker DB deactivate rollback failed for %s",
+                user_id,
+                exc_info=True,
+            )
+
+    async def on_GET(
+        self, request: "SynapseRequest", idp_id: Optional[str] = None
+    ) -> None:
+        _apply_oauth_security_headers(request)
+        client_ip = _get_real_client_ip(request)
+        if not _OAUTH_GUARD.check_rate(
+            f"websso_get:{client_ip}", limit=30, window_sec=60.0
+        ):
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        redirect_url = validate_web_sso_redirect_url(_arg_str(request, "redirectUrl"))
+        if not redirect_url:
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        raw_action = (
+            _arg_str(request, "action")
+            or _arg_str(request, "org.matrix.msc3824.action")
+        ).strip().lower()
+        is_reg = raw_action == "register"
+        mode = "register" if is_reg else "login"
+
+        reg_enabled = bool(self.hs.config.registration.enable_registration)
+        captcha_enabled, site_key, _, captcha_configured = self._captcha_settings()
+        warn = ""
+        if is_reg and not reg_enabled:
+            warn = "Máy chủ hiện không mở tự đăng ký tài khoản mới. Vui lòng quay lại và đăng nhập bằng tài khoản đã được cấp."
+        elif is_reg and reg_enabled and captcha_enabled and not captcha_configured:
+            warn = "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
+
+        now_ms = int(self.hs.get_clock().time_msec())
+        challenge_token = mint_oauth_challenge_token(
+            self.hs,
+            client_id="web_sso",
+            redirect_uri=redirect_url,
+            code_challenge="web_sso",
+            mode=mode,
+            now_ms=now_ms,
+        )
+
+        page = _render_authorize_page(
+            server_name=self.hs.hostname,
+            mode=mode,
+            reg_enabled=reg_enabled,
+            captcha_enabled=captcha_enabled and captcha_configured,
+            recaptcha_site_key=site_key if captcha_configured else "",
+            oauth_params={
+                "redirectUrl": redirect_url,
+                "action": mode,
+                "challenge_token": challenge_token,
+            },
+            error_msg=warn,
+            form_action="/_matrix/client/v3/login/sso/redirect",
+            footer_text="Bảo mật theo giao thức Matrix &bull; Single Sign-On",
+        )
+        respond_with_html(request, 200, page)
+        return None
+
+    async def on_POST(
+        self, request: "SynapseRequest", idp_id: Optional[str] = None
+    ) -> None:
+        _apply_oauth_security_headers(request)
+        form = _parse_form_or_json(request)
+        client_ip = _get_real_client_ip(request)
+
+        honeypot = (form.get("website_url") or _arg_str(request, "website_url")).strip()
+        if honeypot:
+            logger.warning("STAFF Web SSO: blocked honeypot submission from %s", client_ip)
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        raw_redirect = form.get("redirectUrl") or _arg_str(request, "redirectUrl")
+        redirect_url = validate_web_sso_redirect_url(raw_redirect)
+        if not redirect_url:
+            respond_with_redirect(request, _BROWSER_FALLBACK_REDIRECT, statusCode=302)
+            return None
+
+        rate_ok = _OAUTH_GUARD.check_rate(
+            f"websso_post:{client_ip}", limit=12, window_sec=60.0
+        )
+        now_ms = int(self.hs.get_clock().time_msec())
+
+        reg_enabled = bool(self.hs.config.registration.enable_registration)
+        captcha_enabled, site_key, secret_key, captcha_configured = (
+            self._captcha_settings()
+        )
+
+        raw_action = (
+            form.get("action")
+            or _arg_str(request, "action")
+            or _arg_str(request, "org.matrix.msc3824.action")
+        ).strip().lower()
+        expected_mode = "register" if raw_action == "register" else "login"
+        form_mode = (
+            form.get("form_mode") or _arg_str(request, "form_mode", expected_mode)
+        ).strip().lower()
+        if form_mode not in ("login", "register"):
+            form_mode = expected_mode
+
+        raw_full_name = (
+            form.get("full_name") or _arg_str(request, "full_name")
+        ).strip()
+        raw_phone = (form.get("phone") or _arg_str(request, "phone")).strip()
+        raw_username = (form.get("username") or _arg_str(request, "username")).strip()
+        localpart = _normalize_localpart(raw_username, self.hs.hostname)
+        password = (
+            form.get("password") if "password" in form else _arg_str(request, "password")
+        )
+        password_confirm = (
+            form.get("password_confirm")
+            if "password_confirm" in form
+            else _arg_str(request, "password_confirm")
+        )
+
+        def _mint_retry_token() -> str:
+            return mint_oauth_challenge_token(
+                self.hs,
+                client_id="web_sso",
+                redirect_uri=redirect_url,
+                code_challenge="web_sso",
+                mode=form_mode,
+                now_ms=now_ms,
+            )
+
+        def _fail(message: str) -> None:
+            page = _render_authorize_page(
+                server_name=self.hs.hostname,
+                mode=form_mode,
+                reg_enabled=reg_enabled,
+                captcha_enabled=captcha_enabled and captcha_configured,
+                recaptcha_site_key=site_key if captcha_configured else "",
+                oauth_params={
+                    "redirectUrl": redirect_url,
+                    "action": form_mode,
+                    "challenge_token": _mint_retry_token(),
+                },
+                username_val=localpart,
+                full_name_val=raw_full_name,
+                phone_val=raw_phone,
+                error_msg=message,
+                form_action="/_matrix/client/v3/login/sso/redirect",
+                footer_text="Bảo mật theo giao thức Matrix &bull; Single Sign-On",
+            )
+            respond_with_html(request, 200, page)
+            return None
+
+        if not rate_ok:
+            return _fail("Bạn gửi yêu cầu quá nhanh. Vui lòng đợi 1 phút rồi thử lại.")
+
+        submitted_challenge = (
+            form.get("challenge_token") or _arg_str(request, "challenge_token")
+        ).strip()
+        tok_err = verify_oauth_challenge_token(
+            self.hs,
+            submitted_challenge,
+            client_id="web_sso",
+            redirect_uri=redirect_url,
+            code_challenge="web_sso",
+            mode=form_mode,
+            now_ms=now_ms,
+            require_human_delay=(form_mode == "register"),
+        )
+        if tok_err:
+            return _fail(tok_err)
+
+        if not localpart or not password:
+            return _fail("Thông tin đăng nhập không hợp lệ.")
+        if len(localpart) > 64:
+            return _fail("Tên đăng nhập không hợp lệ.")
+        if len(password) < 6 or len(password) > 128:
+            return _fail("Mật khẩu không hợp lệ.")
+
+        lock_rem = _OAUTH_GUARD.is_locked_out(client_ip, localpart)
+        if lock_rem > 0:
+            return _fail(
+                f"Tài khoản tạm khóa đăng nhập {lock_rem} giây do thử sai quá nhiều lần. Vui lòng đợi rồi thử lại."
+            )
+
+        auth_handler = self.hs.get_auth_handler()
+        reg_handler = self.hs.get_registration_handler()
+        store = self.store
+        user_id: Optional[str] = None
+
+        if form_mode == "register":
+            if not reg_enabled:
+                return _fail("Máy chủ hiện đã đóng tự đăng ký tài khoản mới.")
+            norm_full_name, fn_err = validate_vietnamese_full_name(raw_full_name)
+            if fn_err or not norm_full_name:
+                return _fail(fn_err or "Họ và tên không hợp lệ.")
+            norm_phone, ph_err = validate_vietnamese_phone(raw_phone)
+            if ph_err or not norm_phone:
+                return _fail(ph_err or "Số điện thoại không hợp lệ.")
+            if len(localpart) < 3 or len(localpart) > 32:
+                return _fail("Tên đăng nhập không hợp lệ.")
+            if password != password_confirm:
+                return _fail("Mật khẩu xác nhận không khớp.")
+
+            try:
+                await reg_handler.check_username(localpart)
+            except SynapseError as e:
+                return _fail(_friendly_synapse_error(e))
+
+            phone_taken_fn = (
+                getattr(store, "is_phone_number_taken", None)
+                if store is not None
+                else None
+            )
+            if callable(phone_taken_fn) and await phone_taken_fn(norm_phone):
+                return _fail("Số điện thoại đã được sử dụng.")
+
+            if not _OAUTH_GUARD.check_rate(
+                f"reg_quota:{client_ip}", limit=4, window_sec=600.0
+            ):
+                return _fail(
+                    "Mạng của bạn vừa tạo quá nhiều tài khoản mới. Vui lòng thử lại sau 10 phút."
+                )
+            if captcha_enabled:
+                if not captcha_configured:
+                    return _fail(
+                        "Máy chủ đang bật bảo vệ Captcha nhưng chưa cấu hình khóa reCAPTCHA."
+                    )
+                cap_err = await self._verify_recaptcha(request, secret_key, form)
+                if cap_err:
+                    return _fail(cap_err)
+
+            try:
+                await self.hs.get_registration_ratelimiter().ratelimit(
+                    None, client_ip
+                )
+            except SynapseError as e:
+                return _fail(_friendly_synapse_error(e))
+            except Exception:
+                pass
+
+            try:
+                pw_hash = await auth_handler.hash(password)
+                user_id = await reg_handler.register_user(
+                    localpart=localpart,
+                    password_hash=pw_hash,
+                    default_display_name=norm_full_name,
+                )
+                register_known_real_user(user_id)
+                reg_prof_fn = (
+                    getattr(store, "user_profile_register_atomic", None)
+                    if store is not None
+                    else None
+                )
+                if callable(reg_prof_fn):
+                    claimed = await reg_prof_fn(
+                        user_id=user_id,
+                        full_name=norm_full_name,
+                        phone_number=norm_phone,
+                    )
+                    if not claimed:
+                        await self._rollback_duplicate_phone_user(user_id)
+                        return _fail("Số điện thoại đã được sử dụng.")
+            except SynapseError as e:
+                return _fail(_friendly_synapse_error(e))
+            except Exception:
+                logger.exception("STAFF Web SSO: registration failed for %r", localpart)
+                return _fail("Đã xảy ra lỗi khi tạo tài khoản, vui lòng thử lại.")
+        else:
+            try:
+                user_id, _ = await auth_handler.validate_login(
+                    login_submission={
+                        "type": "m.login.password",
+                        "identifier": {"type": "m.id.user", "user": localpart},
+                        "password": password,
+                    },
+                    ratelimit=True,
+                )
+                main_store = self.hs.get_datastores().main
+                if await main_store.get_user_deactivated_status(user_id):
+                    return _fail(
+                        "Tài khoản này đã bị vô hiệu hóa. Vui lòng liên hệ quản trị viên."
+                    )
+                if await main_store.get_user_locked_status(user_id):
+                    return _fail(
+                        "Tài khoản này đang bị tạm khóa. Vui lòng liên hệ quản trị viên."
+                    )
+                _OAUTH_GUARD.clear_auth_failures(client_ip, localpart)
+            except (LoginError, SynapseError) as e:
+                _OAUTH_GUARD.record_auth_failure(client_ip, localpart)
+                return _fail(_friendly_synapse_error(e))
+            except Exception:
+                logger.exception("STAFF Web SSO: login failed for %r", localpart)
+                return _fail("Không thể đăng nhập lúc này, vui lòng thử lại.")
+
+        assert user_id is not None
+        try:
+            login_token = await auth_handler.create_login_token_for_user_id(
+                user_id,
+                duration_ms=2 * 60 * 1000,
+                auth_provider_id="staff_web_sso",
+            )
+        except Exception:
+            logger.exception(
+                "STAFF Web SSO: failed minting login_token for %s", user_id
+            )
+            return _fail("Không thể khởi tạo phiên đăng nhập, vui lòng thử lại.")
+
+        target_url = append_login_token_to_redirect_url(redirect_url, login_token)
+        logger.info(
+            "STAFF Web SSO: %s succeeded for user=%s redirect_host=%s",
+            form_mode,
+            user_id,
+            urllib.parse.urlsplit(redirect_url).netloc,
+        )
+
+        if is_trusted_web_sso_redirect_url(redirect_url, self.hs):
+            respond_with_redirect(request, target_url.encode("utf-8"), statusCode=303)
+            return None
+
+        display_domain = urllib.parse.urlsplit(redirect_url).netloc
+        confirm_html = _render_web_sso_confirm_page(
+            display_domain=display_domain,
+            final_redirect_url=target_url,
+        )
+        respond_with_html(request, 200, confirm_html)
+        return None

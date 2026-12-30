@@ -284,6 +284,93 @@ async def is_elementx_client_request(
     return False
 
 
+_DEFAULT_CONSOLE_ORIGINS = frozenset({"https://svchat3.domainchung.com"})
+_MOBILE_NATIVE_UA_EXCLUSIONS = (
+    "element classic",
+    "matrixandroidsdk",
+    "element x",
+    "elementx",
+    "matrixrustsdk",
+    "matrix-rust-sdk",
+    "riot.im/",
+)
+
+
+def _decode_req_header_str(request: Any, name: bytes) -> str:
+    raw = _read_header_bytes(request, name)
+    if not raw:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("latin1", errors="ignore").strip()
+    return str(raw).strip()
+
+
+def should_force_web_sso_request(
+    request: Optional["IRequest"],
+    hs: Optional["HomeServer"] = None,
+) -> bool:
+    """Return True when `request` originates from a regular web browser / Element Web
+    (or unpatched desktop Electron client without `X-STAFF-Client: 1`) and must
+    authenticate/register exclusively via SSO.
+
+    Exempts:
+      - STAFF desktop client (`X-STAFF-Client: 1` on `element-desktop-hihi`)
+      - Admin / operator console origins (`https://svchat3.domainchung.com` / `staff.console_origins`)
+      - Element Classic Mobile (Android & iOS)
+      - Element X Mobile (Android & iOS — uses native MSC2965 OAuth2)
+      - Non-browser server-side CLI / health scripts (`curl`, `Python-urllib`, etc.)
+    """
+    if request is None:
+        return False
+    staff_cfg = getattr(getattr(hs, "config", None), "staff", None) if hs is not None else None
+    if staff_cfg is not None:
+        if not getattr(staff_cfg, "staff_enabled", True):
+            return False
+        if not getattr(staff_cfg, "staff_force_web_sso", True):
+            return False
+
+    # 1. Staff PC (`element-desktop-hihi` sending `X-STAFF-Client: 1`) is never forced onto web SSO.
+    if is_staff_client_http_request(request, hs):
+        return False
+
+    # 2. Operator console / Ketesa synapse-admin (`https://svchat3.domainchung.com`) is exempt.
+    raw_console = (
+        getattr(staff_cfg, "staff_console_origins", None)
+        if staff_cfg is not None
+        else None
+    )
+    console_origins = (
+        {str(o).strip().rstrip("/").lower() for o in raw_console if str(o).strip()}
+        if raw_console
+        else set(_DEFAULT_CONSOLE_ORIGINS)
+    )
+
+    origin = _decode_req_header_str(request, b"Origin").rstrip("/").lower()
+    if origin and origin in console_origins:
+        return False
+
+    referer = _decode_req_header_str(request, b"Referer").lower()
+    if not origin and referer:
+        for co in console_origins:
+            if referer == co or referer.startswith(co + "/"):
+                return False
+
+    ua_low = _decode_req_header_str(request, b"User-Agent").lower()
+    if ua_low and any(marker in ua_low for marker in _MOBILE_NATIVE_UA_EXCLUSIONS):
+        return False
+
+    # 3. Any browser request (CORS `Origin`, Fetch Metadata `Sec-Fetch-*`, or `Mozilla/5.0` UA)
+    #    without `X-STAFF-Client: 1` is treated as Element Web / regular browser client.
+    if origin:
+        return True
+    for sec_hdr in (b"Sec-Fetch-Mode", b"Sec-Fetch-Dest", b"Sec-Fetch-Site"):
+        if _decode_req_header_str(request, sec_hdr):
+            return True
+    if ua_low.startswith("mozilla/"):
+        return True
+    return False
+
+
 def is_hidden_state_event(event_type: str) -> bool:
     return event_type in HIDDEN_STATE_TYPES
 

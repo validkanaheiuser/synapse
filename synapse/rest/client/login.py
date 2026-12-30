@@ -137,6 +137,26 @@ class LoginRestServlet(RestServlet):
         _load_sso_handlers(hs)
 
     def on_GET(self, request: SynapseRequest) -> tuple[int, JsonDict]:
+        staff_cfg = getattr(self.hs.config, "staff", None)
+        if staff_cfg is not None and getattr(staff_cfg, "staff_enabled", False):
+            request.setHeader(
+                b"Cache-Control",
+                b"private, no-store, no-cache, max-age=0",
+            )
+            request.setHeader(b"Vary", b"User-Agent, Origin, X-STAFF-Client")
+            from synapse.staff_filter import should_force_web_sso_request
+
+            if should_force_web_sso_request(request, self.hs):
+                return 200, {
+                    "flows": [
+                        {
+                            "type": LoginRestServlet.SSO_TYPE,
+                            "org.matrix.msc3824.delegated_oidc_compatibility": True,
+                        },
+                        {"type": LoginRestServlet.TOKEN_TYPE},
+                    ]
+                }
+
         flows: list[JsonDict] = []
         if self.jwt_enabled:
             flows.append({"type": LoginRestServlet.JWT_TYPE})
@@ -199,6 +219,22 @@ class LoginRestServlet(RestServlet):
         )
 
         request_info = request.request_info()
+
+        staff_cfg = getattr(self.hs.config, "staff", None)
+        if staff_cfg is not None and getattr(staff_cfg, "staff_enabled", False):
+            from synapse.staff_filter import should_force_web_sso_request
+
+            if should_force_web_sso_request(
+                request, self.hs
+            ) and login_submission.get("type") not in (
+                LoginRestServlet.TOKEN_TYPE,
+                LoginRestServlet.APPSERVICE_TYPE,
+            ):
+                raise LoginError(
+                    403,
+                    "Web clients must sign in via Single Sign-On (SSO).",
+                    errcode=Codes.FORBIDDEN,
+                )
 
         try:
             if login_submission["type"] == LoginRestServlet.APPSERVICE_TYPE:
@@ -744,6 +780,15 @@ def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
         or hs.config.oidc.oidc_enabled
     ):
         SsoRedirectServlet(hs).register(http_server)
+    elif getattr(hs.config, "staff", None) is not None and (
+        hs.config.staff.staff_enabled
+        and getattr(hs.config.staff, "staff_force_web_sso", True)
+    ):
+        from synapse.staff_module.rest_oauth_bridge import (
+            StaffWebSsoRedirectServlet,
+        )
+
+        StaffWebSsoRedirectServlet(hs).register(http_server)
     if hs.config.cas.cas_enabled:
         CasTicketServlet(hs).register(http_server)
 
