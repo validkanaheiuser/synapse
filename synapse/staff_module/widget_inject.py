@@ -37,15 +37,25 @@ logger = logging.getLogger(__name__)
 WIDGET_EVENT_TYPE = "im.vector.modular.widgets"
 
 
+PINNED_LINKS_HEADER_TEXT = "📌 HỖ TRỢ NHANH 📌"
+PINNED_LINKS_BULLET_ICON = "🔷"
+
+
 def build_pinned_links_message_content(
     widgets: Iterable[Dict[str, Any]],
 ) -> Optional[Tuple[Dict[str, Any], str]]:
     """Build `(m.room.message content, sha256 content_hash)` from staff widgets.
 
-    Formats links as `"Link 1 | Link 2 | Link 3"` with embedded HTML `<a>` tags
-    so Element X (Android & iOS) and Element Classic render clickable links in
-    both the timeline and the Pinned Messages banner.  Returns None when there
-    are no valid HTTP(S) widgets.
+    Formats links using the Quick Support Markdown card style:
+        **📌 HỖ TRỢ NHANH 📌**
+        ---
+        * 🔷 [**Trang chủ hệ thống**](https://example.com)
+        * 🔷 [**Hướng dẫn sử dụng**](https://example.com)
+
+    Compiled to Matrix custom HTML (`<h2><strong>...</strong></h2><ul><li>...`)
+    so Element X (Android & iOS) and Element Classic render the heading and
+    clickable bold links identically.  Returns None when there are no valid
+    HTTP(S) widgets.
     """
     ordered = sorted(
         widgets,
@@ -68,10 +78,21 @@ def build_pinned_links_message_content(
     if not items:
         return None
 
-    plain_body = " | ".join(name for name, _ in items)
-    html_body = " | ".join(
-        f'<a href="{html.escape(url, quote=True)}">{html.escape(name, quote=False)}</a>'
-        for name, url in items
+    plain_lines = [PINNED_LINKS_HEADER_TEXT]
+    li_parts: List[str] = []
+    for name, url in items:
+        plain_lines.append(f"• {PINNED_LINKS_BULLET_ICON} {name}")
+        escaped_url = html.escape(url, quote=True)
+        escaped_name = html.escape(name, quote=False)
+        li_parts.append(
+            f"<li>{PINNED_LINKS_BULLET_ICON} "
+            f'<a href="{escaped_url}"><strong>{escaped_name}</strong></a></li>'
+        )
+
+    plain_body = "\n".join(plain_lines)
+    html_body = (
+        f"<h2><strong>{PINNED_LINKS_HEADER_TEXT}</strong></h2>"
+        f"<ul>{''.join(li_parts)}</ul>"
     )
     content: Dict[str, Any] = {
         "msgtype": "m.text",

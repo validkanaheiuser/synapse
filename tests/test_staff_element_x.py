@@ -301,11 +301,19 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
         built = build_pinned_links_message_content(widgets)
         assert built is not None
         content, digest = built
-        self.assertEqual(content["body"], "Trang chủ | CSKH & Hỗ trợ")
+        self.assertEqual(
+            content["body"],
+            "📌 HỖ TRỢ NHANH 📌\n"
+            "• 🔷 Trang chủ\n"
+            "• 🔷 CSKH & Hỗ trợ",
+        )
         self.assertEqual(
             content["formatted_body"],
-            '<a href="https://example.com">Trang chủ</a> | '
-            '<a href="https://example.com/help?a=1&amp;b=2">CSKH &amp; Hỗ trợ</a>',
+            "<h2><strong>📌 HỖ TRỢ NHANH 📌</strong></h2>"
+            "<ul>"
+            '<li>🔷 <a href="https://example.com"><strong>Trang chủ</strong></a></li>'
+            '<li>🔷 <a href="https://example.com/help?a=1&amp;b=2"><strong>CSKH &amp; Hỗ trợ</strong></a></li>'
+            "</ul>",
         )
         self.assertEqual(len(digest), 64)
 
@@ -607,7 +615,19 @@ class PinBlockerAndPinnedLinksTestCase(IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 self.replaced_events[0]["new_content"]["body"],
-                "Link 1 | Link 2 | Link 3",
+                "📌 HỖ TRỢ NHANH 📌\n"
+                "• 🔷 Link 1\n"
+                "• 🔷 Link 2\n"
+                "• 🔷 Link 3",
+            )
+            self.assertEqual(
+                self.replaced_events[0]["new_content"]["formatted_body"],
+                "<h2><strong>📌 HỖ TRỢ NHANH 📌</strong></h2>"
+                "<ul>"
+                '<li>🔷 <a href="https://one.example"><strong>Link 1</strong></a></li>'
+                '<li>🔷 <a href="https://two.example"><strong>Link 2</strong></a></li>'
+                '<li>🔷 <a href="https://three.example"><strong>Link 3</strong></a></li>'
+                "</ul>",
             )
 
             # 4. Fourth sync when all widgets removed: unpins cleanly
@@ -2693,6 +2713,90 @@ class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
             )
         finally:
             mem_conn.close()
+
+    async def test_563_member_group_room_returns_all_members_masked_and_passes_android_half_guard(
+        self,
+    ) -> None:
+        from types import MappingProxyType
+        from synapse.staff_filter import (
+            get_visible_member_ids,
+            mask_event_dict_for_non_staff,
+            unmask_user_id,
+        )
+
+        owner = "@amazontechnologycompany:xchat247.com"
+        pl11_users = [f"@staffmod{i:03d}:xchat247.com" for i in range(173)]
+        viewer = "@nguyenmanhthang:xchat247.com"
+        regular_users = [viewer] + [
+            f"@customer{i:03d}:xchat247.com" if i % 2 == 0 else f"@khachhang{i}amz:xchat247.com"
+            for i in range(1, 389)
+        ]
+        all_joined = [owner] + pl11_users + regular_users
+        self.assertEqual(len(all_joined), 563)
+
+        pl_map = {owner: 100, **{u: 11 for u in pl11_users}}
+        hs_stub = SimpleNamespace(
+            config=SimpleNamespace(staff=SimpleNamespace(staff_enabled=True)),
+            _staff_store=SimpleNamespace(is_staff_user=lambda _u: False),
+        )
+
+        visible = await get_visible_member_ids(
+            hs_stub, "!gRARUaoukzcpNbHIwb:xchat247.com", viewer, all_joined
+        )
+        self.assertIsNone(visible)
+
+        immutable_prev = MappingProxyType(
+            {"membership": "join", "displayname": "khachhang1amz"}
+        )
+        chunk = []
+        for uid in all_joined:
+            ev = {
+                "type": "m.room.member",
+                "sender": uid,
+                "state_key": uid,
+                "content": {
+                    "membership": "join",
+                    "displayname": "Nguyễn Bảo Khang" if uid.endswith("1amz:xchat247.com") else "Khách Hàng",
+                },
+                "unsigned": {},
+            }
+            if uid == "@khachhang1amz:xchat247.com":
+                ev["unsigned"]["prev_content"] = immutable_prev
+                ev["prev_content"] = immutable_prev
+            chunk.append(ev)
+
+        for ev in chunk:
+            mask_event_dict_for_non_staff(
+                ev, viewer, False, hs_stub._staff_store, pl_map
+            )
+
+        # Element X Android RoomMemberListPresenter.kt:100 guard:
+        # joined.size < roomInfo.joinedMembersCount / 2 MUST be False!
+        self.assertEqual(len(chunk), 563)
+        self.assertFalse(len(chunk) < 563 // 2)
+
+        returned_state_keys = [ev["state_key"] for ev in chunk]
+        # Owner (PL=100), all 173 PL=11 members, and viewer (self) remain unmasked
+        self.assertIn(owner, returned_state_keys)
+        self.assertIn(viewer, returned_state_keys)
+        for u in pl11_users:
+            self.assertIn(u, returned_state_keys)
+
+        # All other 388 PL=0 regular members are masked and round-trip cleanly
+        for u in regular_users:
+            if u == viewer:
+                continue
+            self.assertNotIn(u, returned_state_keys)
+        self.assertEqual({unmask_user_id(sk) for sk in returned_state_keys}, set(all_joined))
+
+        # Real full name displayname is preserved, while prev_content raw localpart is masked without mutating immutable_prev
+        kh1_ev = next(
+            ev for ev in chunk if unmask_user_id(ev["state_key"]) == "@khachhang1amz:xchat247.com"
+        )
+        self.assertEqual(kh1_ev["content"]["displayname"], "Nguyễn Bảo Khang")
+        self.assertNotEqual(kh1_ev["unsigned"]["prev_content"]["displayname"], "khachhang1amz")
+        self.assertEqual(immutable_prev["displayname"], "khachhang1amz")
+
 
 
 

@@ -960,11 +960,36 @@ def mask_event_dict_for_non_staff(
                 dn = content.get("displayname")
                 if target.startswith("@") and ":" in target:
                     lp = target[1:].split(":", 1)[0]
+                    domain_part = target[1:].split(":", 1)[1]
                     sfx = get_mask_suffix(lp)
                     if dn is None or dn == "" or dn == lp:
                         content["displayname"] = f"{lp}{sfx}"
                     elif dn == target:
-                        content["displayname"] = f"@{lp}{sfx}:{target[1:].split(':', 1)[1]}"
+                        content["displayname"] = f"@{lp}{sfx}:{domain_part}"
+
+                    # Ensure unsigned.prev_content / top-level prev_content never
+                    # leaks a prior displayname that was equal to the raw localpart
+                    # or raw MXID, without mutating cached immutable mappings.
+                    unsigned_obj = ev.get("unsigned")
+                    raw_prev = (
+                        unsigned_obj.get("prev_content")
+                        if isinstance(unsigned_obj, dict)
+                        else None
+                    ) or ev.get("prev_content")
+                    if raw_prev is not None and hasattr(raw_prev, "get"):
+                        prev_dn = raw_prev.get("displayname")
+                        masked_prev_dn = None
+                        if prev_dn == lp:
+                            masked_prev_dn = f"{lp}{sfx}"
+                        elif prev_dn == target:
+                            masked_prev_dn = f"@{lp}{sfx}:{domain_part}"
+                        if masked_prev_dn is not None:
+                            new_prev = dict(raw_prev)
+                            new_prev["displayname"] = masked_prev_dn
+                            if isinstance(unsigned_obj, dict) and "prev_content" in unsigned_obj:
+                                unsigned_obj["prev_content"] = new_prev
+                            if "prev_content" in ev:
+                                ev["prev_content"] = new_prev
         elif ev_type == "m.room.power_levels":
             users = content.get("users")
             if isinstance(users, dict):
@@ -1151,47 +1176,20 @@ async def get_visible_member_ids(
     *,
     request: Optional["IRequest"] = None,
 ) -> Optional[FrozenSet[str]]:
-    """Return the allowed member IDs, or None for an unrestricted requester.
+    """Return None so all room members remain visible across Element X & Classic.
 
-    Only ordinary users with room power level 0 are restricted. Staff users
-    and members with power >= 11 remain visible, including invited members.
-    STAFF clients identified by the staff header also receive the full list,
-    even when the requester is not allowlisted and has room power 0. Callers
-    must perform the normal authentication and room-access checks first.
-    Current permissions also govern historical /members requests.
+    Previously this function stripped `PL < 11` members for `PL == 0` non-staff
+    viewers, which caused:
+      1. Missing members on Element X iOS & Android (`174/563` shown under `563 People`).
+      2. Infinite loading spinner on Element X Android (`RoomMemberListPresenter.kt`
+         drops `/members` whenever `joined.size < joinedMembersCount / 2`, e.g.
+         `174 < 563 / 2` in 500+ member rooms).
+
+    All `PL < 11` non-staff members in group rooms are already protected by
+    natural username masking (`mask_event_dict_for_non_staff` / `mask_user_if_needed`)
+    and server-enforced DM/invite blocking against masked MXIDs.
     """
-    from synapse.api.constants import EventTypes
-    from synapse.event_auth import get_user_power_level
-    from synapse.types.state import StateFilter
-
-    if not hs.config.staff.staff_enabled:
-        return None
-
-    if request is not None and has_staff_header(request):
-        return None
-
-    staff_store = getattr(hs, "_staff_store", None)
-    if staff_store is not None and staff_store.is_staff_user(requester_user):
-        return None
-
-    auth_events = await hs.get_storage_controllers().state.get_current_state(
-        room_id,
-        StateFilter.from_types(
-            [(EventTypes.Create, ""), (EventTypes.PowerLevels, "")]
-        ),
-    )
-    # Use Matrix's own power calculation, including users_default and the
-    # implicit power of room creators. Do not fall back to an unfiltered list
-    # if the state lookup fails.
-    if get_user_power_level(requester_user, auth_events) != 0:
-        return None
-
-    return frozenset(
-        user_id
-        for user_id in member_ids
-        if (staff_store is not None and staff_store.is_staff_user(user_id))
-        or get_user_power_level(user_id, auth_events) >= 11
-    )
+    return None
 
 
 async def is_room_owner(hs: "HomeServer", room_id: str, user_id: str) -> bool:

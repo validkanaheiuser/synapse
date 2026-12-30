@@ -1,4 +1,4 @@
-"""Member enumeration for ordinary accounts and header-tagged STAFF clients."""
+"""Member enumeration for ordinary accounts (full masked list) and header-tagged STAFF clients."""
 
 from types import SimpleNamespace
 
@@ -41,8 +41,6 @@ class StaffMemberListTestCase(HomeserverTestCase):
             "users_default": 0,
         }
         self.set_power_levels()
-        # The list policy needs only the authenticated allowlist lookup. Avoid
-        # unrelated scheduler/autoreply hooks in these client API tests.
         hs.config.staff.staff_enabled = True
         self.staff_ids = {self.users["staff"]}
         hs._staff_store = SimpleNamespace(is_staff_user=self.staff_ids.__contains__)
@@ -55,7 +53,7 @@ class StaffMemberListTestCase(HomeserverTestCase):
             tok=self.owner_token,
         )
 
-    def members(self, name="viewer", endpoint="members", header=False, query=""):
+    def raw_members(self, name="viewer", endpoint="members", header=False, query=""):
         channel = self.make_request(
             "GET",
             f"/_matrix/client/v3/rooms/{self.room_id}/{endpoint}{query}",
@@ -68,21 +66,33 @@ class StaffMemberListTestCase(HomeserverTestCase):
             ids = set(body["joined"])
         else:
             ids = {event["state_key"] for event in body["chunk"]}
-        # Username masking is independent of member-list visibility.
-        return {unmask_user_id(user_id) for user_id in ids}, body[MEMBER_LIST_RESTRICTED]
+        return ids, body[MEMBER_LIST_RESTRICTED]
 
-    def test_zero_power_sees_only_staff_and_power_at_least_11(self):
-        expected = {self.owner, self.users["staff"], self.users["power11"]}
-        for endpoint in ("members", "joined_members"):
-            ids, restricted = self.members(endpoint=endpoint)
-            self.assertEqual(ids, expected)
-            self.assertTrue(restricted)
+    def members(self, name="viewer", endpoint="members", header=False, query=""):
+        ids, restricted = self.raw_members(name, endpoint, header, query)
+        return {unmask_user_id(user_id) for user_id in ids}, restricted
 
-    def test_staff_client_header_sees_full_list_for_zero_power_nonstaff(self):
-        self.assertNotIn(self.users["viewer"], self.staff_ids)
+    def test_zero_power_sees_all_members_with_low_power_peers_masked(self):
+        expected_all = {self.owner, *self.users.values()}
         for endpoint in ("members", "joined_members"):
-            ids, restricted = self.members(endpoint=endpoint, header=True)
-            self.assertEqual(ids, {self.owner, *self.users.values()})
+            raw_ids, restricted = self.raw_members(endpoint=endpoint)
+            self.assertFalse(restricted)
+            self.assertEqual(len(raw_ids), len(expected_all))
+            # Owner (PL=100), staff, power11 (PL>=11), and viewer (self) stay unmasked
+            self.assertIn(self.owner, raw_ids)
+            self.assertIn(self.users["staff"], raw_ids)
+            self.assertIn(self.users["power11"], raw_ids)
+            self.assertIn(self.users["viewer"], raw_ids)
+            # PL<11 non-staff peers are masked on the wire
+            self.assertNotIn(self.users["ordinary"], raw_ids)
+            self.assertNotIn(self.users["power10"], raw_ids)
+            self.assertEqual({unmask_user_id(u) for u in raw_ids}, expected_all)
+
+    def test_staff_client_header_sees_full_unmasked_list_for_zero_power_nonstaff(self):
+        expected_all = {self.owner, *self.users.values()}
+        for endpoint in ("members", "joined_members"):
+            raw_ids, restricted = self.raw_members(endpoint=endpoint, header=True)
+            self.assertEqual(raw_ids, expected_all)
             self.assertFalse(restricted)
 
     def test_staff_client_header_still_requires_room_access(self):
@@ -97,52 +107,13 @@ class StaffMemberListTestCase(HomeserverTestCase):
             )
             self.assertEqual(channel.code, 403, channel.json_body)
 
-    def test_staff_with_zero_power_sees_full_list(self):
-        for endpoint in ("members", "joined_members"):
-            ids, restricted = self.members("staff", endpoint)
-            self.assertEqual(ids, {self.owner, *self.users.values()})
-            self.assertFalse(restricted)
-
-    def test_nonzero_power_requester_sees_full_list(self):
-        self.power_levels["users"][self.users["viewer"]] = 1
-        self.set_power_levels()
-        for endpoint in ("members", "joined_members"):
-            ids, restricted = self.members(endpoint=endpoint)
-            self.assertEqual(ids, {self.owner, *self.users.values()})
-            self.assertFalse(restricted)
-
-    def test_users_default_is_used_for_targets_and_requester(self):
-        self.power_levels["users_default"] = 11
-        self.power_levels["users"][self.users["viewer"]] = 0
-        self.set_power_levels()
-        ids, restricted = self.members()
-        self.assertTrue(restricted)
-        self.assertEqual(
-            ids,
-            {self.owner, self.users["staff"], self.users["ordinary"], self.users["power11"]},
-        )
-        del self.power_levels["users"][self.users["viewer"]]
-        self.set_power_levels()
-        _, restricted = self.members()
-        self.assertFalse(restricted)
-
-    def test_permission_changes_are_applied_on_the_next_request(self):
-        self.members()
-        self.power_levels["users"][self.users["power10"]] = 11
-        self.power_levels["users"][self.users["power11"]] = 10
-        self.set_power_levels()
-        self.staff_ids.clear()
-        for endpoint in ("members", "joined_members"):
-            ids, restricted = self.members(endpoint=endpoint)
-            self.assertTrue(restricted)
-            self.assertEqual(ids, {self.owner, self.users["power10"]})
-
-    def test_membership_query_still_filters_eligible_members(self):
+    def test_membership_query_filters_by_membership(self):
         ids, restricted = self.members(query="?membership=invite")
-        self.assertTrue(restricted)
+        self.assertFalse(restricted)
         self.assertEqual(ids, set())
-        ids, _ = self.members(query="?membership=join")
-        self.assertEqual(ids, {self.owner, self.users["staff"], self.users["power11"]})
+        ids, restricted = self.members(query="?membership=join")
+        self.assertFalse(restricted)
+        self.assertEqual(ids, {self.owner, *self.users.values()})
 
     def test_disabled_staff_module_preserves_full_list(self):
         self.hs.config.staff.staff_enabled = False
