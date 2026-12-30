@@ -98,6 +98,7 @@ MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER = 100
 
 class SlidingSyncHandler:
     def __init__(self, hs: "HomeServer"):
+        self._hs = hs
         self.server_name = hs.hostname
         self.clock = hs.get_clock()
         self.store = hs.get_datastores().main
@@ -792,7 +793,7 @@ class SlidingSyncHandler:
             # `has_new_gap == true` in `matrix-rust-sdk` (`RoomEventCacheState::handle_sync`),
             # triggering `shrink_to_last_reloaded_chunk()` -> `VectorDiff::Clear` + `Append`,
             # which assigns a fresh `TimelineUniqueId` and swaps the image live in-room.
-            staff_store = getattr(self.hs, "_staff_store", None)
+            staff_store = getattr(self._hs, "_staff_store", None)
             has_stealth_redact_in_window = False
             if timeline_from_bound is not None and staff_store is not None:
                 for fe in timeline_events:
