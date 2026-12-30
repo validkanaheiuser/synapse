@@ -97,8 +97,8 @@ class AuthIssuerServlet(RestServlet):
             if not _is_native_elementx_sdk_request(request):
                 raise SynapseError(
                     404,
-                    "OIDC discovery has not been configured on this homeserver",
-                    Codes.NOT_FOUND,
+                    "Unrecognized request",
+                    Codes.UNRECOGNIZED,
                 )
             meta = build_elementx_oauth_metadata(self._hs, request=request)
             return 200, {"issuer": meta["issuer"]}
@@ -184,8 +184,8 @@ class AuthMetadataServlet(RestServlet):
             if not _is_native_elementx_sdk_request(request):
                 raise SynapseError(
                     404,
-                    "OIDC discovery has not been configured on this homeserver",
-                    Codes.NOT_FOUND,
+                    "Unrecognized request",
+                    Codes.UNRECOGNIZED,
                 )
             return 200, build_elementx_oauth_metadata(self._hs, request=request)
 

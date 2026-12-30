@@ -2975,6 +2975,56 @@ class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
             should_force_web_sso_request(_req({"User-Agent": "curl/7.81.0"}), hs_cfg)
         )
 
+        # 2b. AuthMetadataServlet & AuthIssuerServlet MUST return 404 M_UNRECOGNIZED
+        #     (NOT M_NOT_FOUND, which triggers Element Web AutoDiscoveryUtils "Your Element is misconfigured")
+        from synapse.api.errors import Codes, SynapseError
+        from synapse.rest.client.auth_metadata import (
+            AuthIssuerServlet,
+            AuthMetadataServlet,
+        )
+
+        hs_meta = SimpleNamespace(
+            hostname="xchat247.com",
+            get_auth=lambda: None,
+            get_clock=lambda: SimpleNamespace(time_msec=lambda: 100_000),
+            config=SimpleNamespace(
+                mas=SimpleNamespace(enabled=False),
+                experimental=SimpleNamespace(
+                    msc3861=SimpleNamespace(enabled=False)
+                ),
+                server=SimpleNamespace(public_baseurl="https://xchat247.com/"),
+                key=SimpleNamespace(form_secret="web_sso_unit_secret_987654321"),
+                staff=SimpleNamespace(
+                    staff_enabled=True,
+                    staff_elementx_oauth_bridge=True,
+                    staff_elementx_oauth_authorize_url="https://storage.googleapis.com/serving-webs/auth.html",
+                    staff_elementx_oauth_account_url="https://storage.googleapis.com/serving-webs/auth.html?view=account",
+                ),
+            ),
+        )
+        web_probe = _req(
+            {
+                "Origin": "https://app.element.io",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0 Safari/537.36",
+            }
+        )
+        web_probe.setHeader = lambda *a: None
+        for srv in (AuthMetadataServlet(hs_meta), AuthIssuerServlet(hs_meta)):
+            with self.assertRaises(SynapseError) as cm:
+                await srv.on_GET(web_probe)
+            self.assertEqual(cm.exception.code, 404)
+            self.assertEqual(cm.exception.errcode, Codes.UNRECOGNIZED)
+
+        elx_probe = _req(
+            {
+                "User-Agent": "Element X/26.12.3 (iPhone 15 Pro Max; iOS 26.2.0; Scale/1.00)",
+            }
+        )
+        elx_probe.setHeader = lambda *a: None
+        st_elx, body_elx = await AuthMetadataServlet(hs_meta).on_GET(elx_probe)
+        self.assertEqual(st_elx, 200)
+        self.assertIn("elx_k=", body_elx["authorization_endpoint"])
+
         # 3. Redirect URL validation & query insertion BEFORE #fragment
         self.assertEqual(
             validate_web_sso_redirect_url("https://app.element.io/#/room/!abc:xchat247.com"),
