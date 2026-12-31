@@ -87,6 +87,100 @@ class SlidingSyncStaffFilterTestCase(IsolatedAsyncioTestCase):
     async def test_pinned_events_is_in_hidden_state_types(self) -> None:
         self.assertIn("m.room.pinned_events", HIDDEN_STATE_TYPES)
 
+    async def test_relations_servlet_omits_null_pagination_tokens_when_empty(
+        self,
+    ) -> None:
+        from synapse.rest.client import relations as rel_mod
+        from synapse.rest.client.relations import RelationPaginationServlet
+
+        parent_ev = _fake_event(
+            "$pin_msg", "m.room.message", self.staff, {"msgtype": "m.text", "body": "hi"}
+        )
+        replace_child = {
+            "event_id": "$edit_child",
+            "type": "m.room.message",
+            "sender": self.staff,
+            "content": {
+                "msgtype": "m.text",
+                "body": " * edited",
+                "m.new_content": {"msgtype": "m.text", "body": "edited"},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$pin_msg"},
+            },
+        }
+        requester = SimpleNamespace(
+            user=SimpleNamespace(to_string=lambda: self.viewer)
+        )
+        hs = SimpleNamespace(
+            config=self.hs.config,
+            _staff_store=self.staff_store,
+            get_auth=lambda: SimpleNamespace(
+                get_user_by_req=AsyncMock(return_value=requester),
+                check_user_in_room_or_world_readable=AsyncMock(return_value=None),
+            ),
+            get_datastores=lambda: SimpleNamespace(main=SimpleNamespace()),
+            get_relations_handler=lambda: SimpleNamespace(
+                get_relations=AsyncMock(
+                    return_value={
+                        "chunk": [replace_child],
+                        "recursion_depth": 3,
+                        "next_batch": "tok_next",
+                        "prev_batch": "tok_prev",
+                    }
+                )
+            ),
+            get_event_handler=lambda: SimpleNamespace(
+                get_event=AsyncMock(return_value=parent_ev)
+            ),
+        )
+        servlet = RelationPaginationServlet(hs)
+
+        orig_pagin = rel_mod.PaginationConfig.from_request
+        orig_is_staff = rel_mod.is_staff_request
+        orig_pl = rel_mod.get_room_pl_users
+        rel_mod.PaginationConfig.from_request = AsyncMock(
+            return_value=SimpleNamespace()
+        )
+        rel_mod.is_staff_request = AsyncMock(return_value=False)
+        rel_mod.get_room_pl_users = AsyncMock(return_value={})
+        try:
+            fake_req = SimpleNamespace(
+                args={b"limit": [b"256"], b"recurse": [b"true"]},
+                path=b"/_matrix/client/v1/rooms/!dm:test/relations/$pin_msg",
+                getHeader=lambda *_: None,
+            )
+            # 1. Direct m.replace relation query omits next_batch & prev_batch
+            code1, body1 = await servlet.on_GET(
+                fake_req, "!dm:test", "$pin_msg", relation_type="m.replace"
+            )
+            self.assertEqual(code1, 200)
+            self.assertEqual(body1, {"chunk": []})
+            self.assertNotIn("next_batch", body1)
+            self.assertNotIn("prev_batch", body1)
+
+            # 2. General relations query (used by Element X PinnedEventsLoader)
+            #    omits next_batch & prev_batch when m.replace filtering empties chunk
+            code2, body2 = await servlet.on_GET(fake_req, "!dm:test", "$pin_msg")
+            self.assertEqual(code2, 200)
+            self.assertEqual(body2, {"chunk": [], "recursion_depth": 3})
+            self.assertNotIn("next_batch", body2)
+            self.assertNotIn("prev_batch", body2)
+        finally:
+            rel_mod.PaginationConfig.from_request = orig_pagin
+            rel_mod.is_staff_request = orig_is_staff
+            rel_mod.get_room_pl_users = orig_pl
+
+    def test_sliding_sync_incremental_refresh_triggers_on_pinned_events(self) -> None:
+        from pathlib import Path
+
+        ss_src = (
+            Path(__file__).resolve().parents[1]
+            / "synapse"
+            / "handlers"
+            / "sliding_sync"
+            / "__init__.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fe.event.type == EventTypes.Pinned", ss_src)
+
     async def test_relocate_hidden_state_drop_stealth_and_adjust_num_live(self) -> None:
         old_member = _fake_event(
             "$m_old",

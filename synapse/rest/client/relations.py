@@ -87,7 +87,7 @@ class RelationPaginationServlet(RestServlet):
             )
             if event is None:
                 raise SynapseError(404, "Unknown parent event.")
-            return 200, {"chunk": [], "next_batch": None, "prev_batch": None}
+            return 200, {"chunk": []}
 
         pagination_config = await PaginationConfig.from_request(
             self._store, request, default_limit=5, default_dir=Direction.BACKWARDS
@@ -148,10 +148,10 @@ class RelationPaginationServlet(RestServlet):
             chunk = kept
 
         result["chunk"] = chunk
-        # Empty out the pagination tokens only if no relations were kept.
+        # Omit pagination tokens when no relations were kept (never serialize null tokens).
         if not chunk:
-            result["next_batch"] = None
-            result["prev_batch"] = None
+            result.pop("next_batch", None)
+            result.pop("prev_batch", None)
         # === STAFF-MOD END ===
 
         return 200, result

@@ -813,8 +813,11 @@ class SlidingSyncHandler:
             if timeline_from_bound is not None and (
                 has_stealth_redact_in_window
                 or any(
-                    fe.event.type == "m.room.message"
-                    and is_media_replace_content(fe.event.content)
+                    fe.event.type == EventTypes.Pinned
+                    or (
+                        fe.event.type == "m.room.message"
+                        and is_media_replace_content(fe.event.content)
+                    )
                     for fe in timeline_events
                 )
             ):
