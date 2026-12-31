@@ -3479,6 +3479,267 @@ class NaturalMaskingAndVietnameseSsoProfileTestCase(IsolatedAsyncioTestCase):
             bridge_mod.respond_with_redirect = orig_redir
 
 
+class UnifiedUserLookupServletTestCase(IsolatedAsyncioTestCase):
+    async def test_unified_lookup_by_phone_and_username_with_devices_and_dm_vs_group_rooms(
+        self,
+    ) -> None:
+        import json
+        import sqlite3
+        from synapse.staff_module.rest_admin_listing import (
+            StaffAdminUserLookupServlet,
+            _normalize_lookup_query,
+            _summarize_user_agent_device,
+        )
+        from synapse.staff_module.store import StaffStore
+
+        # 1. Verify phone (+84 / 84 / spaces / dashes) & username normalization + UA summary
+        _, lp1, _, ph1, dg1 = _normalize_lookup_query("+84 393-728-068", "xchat247.com")
+        self.assertEqual(ph1, "0393728068")
+        self.assertEqual(dg1, "0393728068")
+
+        _, lp2, _, _, _ = _normalize_lookup_query("@DaoThiMongTruc:xchat247.com", "xchat247.com")
+        self.assertEqual(lp2, "daothimongtruc")
+
+        self.assertEqual(
+            _summarize_user_agent_device(
+                "Element X/26.12.3 (OPPO CPH2641; Android 14; CPH2641_14.0.1.2401(EX01); Sdk 997dd25af)"
+            ),
+            "OPPO CPH2641 · Android 14",
+        )
+        self.assertEqual(
+            _summarize_user_agent_device(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) element-desktop-hihi/1.12.6 Electron/39.2.6"
+            ),
+            "Windows 10/11 · Element Staff 1.12.6",
+        )
+
+        # 2. Spin up an in-memory SQLite DB matching Synapse schema tables
+        conn = sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.executescript(
+            """
+            CREATE TABLE users (
+                name TEXT PRIMARY KEY,
+                creation_ts BIGINT,
+                deactivated INTEGER DEFAULT 0,
+                admin INTEGER DEFAULT 0
+            );
+            CREATE TABLE profiles (
+                full_user_id TEXT PRIMARY KEY,
+                displayname TEXT,
+                avatar_url TEXT
+            );
+            CREATE TABLE staff_user_profiles (
+                user_id TEXT PRIMARY KEY,
+                full_name TEXT NOT NULL,
+                phone_number TEXT NOT NULL,
+                created_ts BIGINT NOT NULL,
+                updated_ts BIGINT NOT NULL
+            );
+            CREATE TABLE staff_user_client_modes (
+                user_id TEXT PRIMARY KEY,
+                classic_last_ts BIGINT NOT NULL DEFAULT 0,
+                elementx_last_ts BIGINT NOT NULL DEFAULT 0,
+                desktop_new_last_ts BIGINT NOT NULL DEFAULT 0
+            );
+            CREATE TABLE devices (
+                user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                display_name TEXT,
+                last_seen BIGINT,
+                ip TEXT,
+                user_agent TEXT,
+                hidden BOOLEAN DEFAULT 0
+            );
+            CREATE TABLE staff_oauth2_refresh_tokens (
+                refresh_hash TEXT PRIMARY KEY,
+                client_id TEXT,
+                user_id TEXT,
+                device_id TEXT
+            );
+            CREATE TABLE user_ips (
+                user_id TEXT NOT NULL,
+                device_id TEXT,
+                ip TEXT NOT NULL,
+                user_agent TEXT NOT NULL,
+                last_seen BIGINT NOT NULL
+            );
+            CREATE TABLE current_state_events (
+                event_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                state_key TEXT NOT NULL
+            );
+            CREATE TABLE room_memberships (
+                event_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                membership TEXT NOT NULL
+            );
+            CREATE TABLE room_stats_state (
+                room_id TEXT PRIMARY KEY,
+                name TEXT,
+                canonical_alias TEXT,
+                topic TEXT,
+                join_rules TEXT
+            );
+            CREATE TABLE room_stats_current (
+                room_id TEXT PRIMARY KEY,
+                joined_members INTEGER NOT NULL,
+                invited_members INTEGER NOT NULL
+            );
+            CREATE TABLE events (
+                event_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                stream_ordering BIGINT NOT NULL,
+                origin_server_ts BIGINT NOT NULL
+            );
+            CREATE TABLE event_json (
+                event_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE account_data (
+                user_id TEXT NOT NULL,
+                account_data_type TEXT NOT NULL,
+                content TEXT NOT NULL
+            );
+            CREATE TABLE staff_dm_pinned_links (
+                room_id TEXT PRIMARY KEY,
+                staff_user TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_ts BIGINT NOT NULL
+            );
+            CREATE TABLE staff_dm_names (
+                user_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                original_name TEXT,
+                custom_name TEXT NOT NULL,
+                updated_ts BIGINT NOT NULL
+            );
+            """
+        )
+
+        cust = "@daothimongtruc:xchat247.com"
+        staff = "@baokhang6677:xchat247.com"
+        cur.execute("INSERT INTO users VALUES (?, ?, 0, 0)", (cust, 1798688858))
+        cur.execute("INSERT INTO users VALUES (?, ?, 0, 0)", (staff, 1798000000))
+        cur.execute("INSERT INTO profiles VALUES (?, ?, NULL)", (cust, "Đào Thị mộng trúc"))
+        cur.execute("INSERT INTO profiles VALUES (?, ?, NULL)", (staff, "Nguyễn Bảo Khang"))
+        cur.execute(
+            "INSERT INTO staff_user_profiles VALUES (?, ?, ?, 1798688858000, 1798688858000)",
+            (cust, "Đào Thị mộng trúc", "0393728068"),
+        )
+        # Hidden cross-signing key (must be excluded) + real Element X Android device
+        cur.execute(
+            "INSERT INTO devices VALUES (?, 'SIGNKEY1', 'master signing key', NULL, NULL, NULL, 1)",
+            (cust,),
+        )
+        cur.execute(
+            "INSERT INTO devices VALUES (?, 'm6HGWQ5QSN', 'Element X', 1798699555356, '127.0.0.1', 'Element X/26.12.3 (OPPO CPH2641; Android 14)', 0)",
+            (cust,),
+        )
+        cur.execute(
+            "INSERT INTO staff_oauth2_refresh_tokens VALUES ('rh1', 'elx', ?, 'm6HGWQ5QSN')",
+            (cust,),
+        )
+        # Diagnostic curl row on 127.0.0.1 vs real public IPv6 row -> public IPv6 must win
+        cur.execute(
+            "INSERT INTO user_ips VALUES (?, 'm6HGWQ5QSN', '127.0.0.1', 'curl/7.81.0', 1798699999000)",
+            (cust,),
+        )
+        cur.execute(
+            "INSERT INTO user_ips VALUES (?, 'm6HGWQ5QSN', '2001:ee0:52a9::77b7', 'Element X/26.12.3 (OPPO CPH2641; Android 14)', 1798699555356)",
+            (cust,),
+        )
+
+        # Rooms:
+        # 1) !dm1:xchat247.com -> 2-person DM with staff (has staff_dm_names + m.direct)
+        # 2) !grp1:xchat247.com -> 588-member Group ("AMAZON SELLER CENTRAL")
+        # 3) !tomb1:xchat247.com -> tombstoned Element X buffer room (must be hidden!)
+        dm_rid = "!dm1:xchat247.com"
+        grp_rid = "!grp1:xchat247.com"
+        tomb_rid = "!tomb1:xchat247.com"
+
+        cur.execute("INSERT INTO current_state_events VALUES ('$m_dm_c', ?, 'm.room.member', ?)", (dm_rid, cust))
+        cur.execute("INSERT INTO room_memberships VALUES ('$m_dm_c', ?, ?, 'join')", (cust, dm_rid))
+        cur.execute("INSERT INTO current_state_events VALUES ('$m_dm_s', ?, 'm.room.member', ?)", (dm_rid, staff))
+        cur.execute("INSERT INTO room_memberships VALUES ('$m_dm_s', ?, ?, 'join')", (staff, dm_rid))
+        cur.execute("INSERT INTO room_stats_state VALUES (?, '', NULL, NULL, 'invite')", (dm_rid,))
+        cur.execute("INSERT INTO room_stats_current VALUES (?, 2, 0)", (dm_rid,))
+        cur.execute("INSERT INTO events VALUES ('$ev_dm_last', ?, 100, 1798692150000)", (dm_rid,))
+        cur.execute("INSERT INTO staff_dm_names VALUES (?, ?, NULL, '31/12_ Đào Thị mộng trúc', 1798690000000)", (staff, dm_rid))
+        cur.execute(
+            "INSERT INTO account_data VALUES (?, 'm.direct', ?)",
+            (cust, json.dumps({staff: [dm_rid]})),
+        )
+
+        cur.execute("INSERT INTO current_state_events VALUES ('$m_grp_c', ?, 'm.room.member', ?)", (grp_rid, cust))
+        cur.execute("INSERT INTO room_memberships VALUES ('$m_grp_c', ?, ?, 'join')", (cust, grp_rid))
+        cur.execute("INSERT INTO room_stats_state VALUES (?, 'AMAZON SELLER CENTRAL', NULL, NULL, 'invite')", (grp_rid,))
+        cur.execute("INSERT INTO room_stats_current VALUES (?, 588, 1)", (grp_rid,))
+        cur.execute("INSERT INTO events VALUES ('$ev_grp_last', ?, 200, 1798695000000)", (grp_rid,))
+
+        cur.execute("INSERT INTO current_state_events VALUES ('$m_tomb_c', ?, 'm.room.member', ?)", (tomb_rid, cust))
+        cur.execute("INSERT INTO room_memberships VALUES ('$m_tomb_c', ?, ?, 'join')", (cust, tomb_rid))
+        cur.execute("INSERT INTO current_state_events VALUES ('$ev_tomb', ?, 'm.room.tombstone', '')", (tomb_rid,))
+        cur.execute("INSERT INTO room_stats_current VALUES (?, 1, 0)", (tomb_rid,))
+        conn.commit()
+
+        async def run_interaction(_desc, fn, *a, **kw):
+            c = conn.cursor()
+            return fn(c, *a, **kw)
+
+        fake_store = SimpleNamespace(
+            _db_pool=SimpleNamespace(runInteraction=run_interaction),
+            is_staff_user=lambda uid: uid == staff,
+            _classify_device_client_family=StaffStore._classify_device_client_family,
+        )
+        fake_hs = SimpleNamespace(
+            hostname="xchat247.com",
+            get_clock=lambda: SimpleNamespace(time_msec=lambda: 1798700000000),
+        )
+        servlet = StaffAdminUserLookupServlet(fake_hs, fake_store)
+        servlet._require_staff_auth = AsyncMock(return_value=SimpleNamespace(actor="secret"))
+        servlet._audit_record = AsyncMock(return_value=None)
+
+        # Search by +84 phone format in the single `q` parameter
+        req_phone = SimpleNamespace(args={b"q": [b"+84 393 728 068"]})
+        code, body = await servlet.on_GET(req_phone)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["total_matches"], 1)
+        u = body["selected_user"]
+        self.assertEqual(u["user_id"], cust)
+        self.assertEqual(u["phone_number"], "0393728068")
+        self.assertEqual(u["creation_ts"], 1798688858000)
+
+        # Only 1 real device (signing key excluded), real IPv6 chosen over diagnostic curl 127.0.0.1
+        self.assertEqual(len(u["devices"]), 1)
+        self.assertEqual(u["devices"][0]["device_id"], "m6HGWQ5QSN")
+        self.assertEqual(u["devices"][0]["ip"], "2001:ee0:52a9::77b7")
+        self.assertEqual(u["devices"][0]["client_label"], "Element X (Android)")
+        self.assertEqual(u["last_active_device"]["device_id"], "m6HGWQ5QSN")
+
+        # Rooms: tombstoned buffer room excluded; 1 Group + 1 DM accurately classified
+        self.assertEqual(u["rooms_summary"], {"total": 2, "dm_count": 1, "group_count": 1})
+        by_rid = {r["room_id"]: r for r in u["rooms"]}
+        self.assertNotIn(tomb_rid, by_rid)
+        self.assertEqual(by_rid[grp_rid]["room_type"], "group")
+        self.assertEqual(by_rid[grp_rid]["name"], "AMAZON SELLER CENTRAL")
+        self.assertEqual(by_rid[dm_rid]["room_type"], "dm")
+        self.assertEqual(by_rid[dm_rid]["dm_peer"]["user_id"], staff)
+        self.assertTrue(by_rid[dm_rid]["dm_peer"]["is_staff"])
+        self.assertEqual(by_rid[dm_rid]["staff_custom_name"], "31/12_ Đào Thị mộng trúc")
+
+        # Search by partial username in the exact same `q` parameter
+        req_uname = SimpleNamespace(args={b"q": [b"mongtruc"]})
+        code2, body2 = await servlet.on_GET(req_uname)
+        self.assertEqual(code2, 200)
+        self.assertEqual(body2["selected_user"]["user_id"], cust)
+        conn.close()
+
+
 
 
 
